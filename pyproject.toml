@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "electrolab-studio"
+dynamic = ["version"]
+description = "Local research data and Origin automation workbench"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["pandas>=2.2,<4", "numpy>=1.26,<3", "scipy>=1.14,<2", "openpyxl>=3.1,<4", "xlrd>=2,<3"]
+
+[project.optional-dependencies]
+gui = ["PySide6-Essentials>=6.8,<7", "pyqtgraph>=0.14,<0.15"]
+origin = ["originpro>=1.1.15,<2; sys_platform == 'win32'"]
+analysis = ["scipy>=1.14,<2"]
+test = ["pytest>=8,<10"]
+battery = ["NewareNDA==2026.6.11"]
+
+[project.scripts]
+electrolab = "electrolab.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["electrolab*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "electrolab.__version__"}
+
+[tool.setuptools.package-data]
+electrolab = ["assets/*.ico"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["artifacts", "fixtures"]
+cache_dir = "tests/artifacts/cache"
+markers = ["origin: requires an installed and licensed Origin"]
