@@ -1,0 +1,2 @@
+[electrolab.analysis]
+observed-maximum = peak_readout:PeakReadout
