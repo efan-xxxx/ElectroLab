@@ -74,6 +74,7 @@ class Workbench(DataManagerActions, TemplateActions, QtWidgets.QMainWindow):
         self.templates.currentIndexChanged.connect(self.template_changed)
         self.templates.activated.connect(lambda _: self.read_layout())
         self.files.currentIndexChanged.connect(self.switch_file)
+        self.start_line.valueChanged.connect(self.reload_source)
         self.header.currentIndexChanged.connect(self.reload_source)
         for combo in (self.backend, self.dpi, self.format):
             combo.currentIndexChanged.connect(self.invalidate)
@@ -144,9 +145,15 @@ class Workbench(DataManagerActions, TemplateActions, QtWidgets.QMainWindow):
         key = self.project.active_id
         if key:
             entry = self.project.datasets[key]
+            entry.start_line = self.start_line.value()
+            entry.curve = None
+            for target, binding in list(self.bindings.items()):
+                if binding.curve.sample.identifier == key:
+                    del self.bindings[target]
+            self.show_bindings()
             try:
                 entry.header = (None, True, False)[self.header.currentIndex()]
-                entry.table = TextImporter().read(entry.path, header=entry.header)
+                entry.table = TextImporter().read(entry.path, header=entry.header, start_line=entry.start_line)
                 entry.error = ""
             except (OSError, ValueError) as error:
                 entry.table = None
@@ -179,6 +186,9 @@ class Workbench(DataManagerActions, TemplateActions, QtWidgets.QMainWindow):
         self.raw.setColumnCount(0)
         self.source.setText(entry.path.name)
         self.source.setToolTip(str(entry.path))
+        with QtCore.QSignalBlocker(self.start_line):
+            self.start_line.setValue(entry.start_line)
+        self.start_line.setEnabled(entry.table is None or entry.table.source.importer == TextImporter.id)
         with QtCore.QSignalBlocker(self.header):
             self.header.setCurrentIndex({None: 0, True: 1, False: 2}[entry.header])
         self.sample.setText(entry.sample_name)

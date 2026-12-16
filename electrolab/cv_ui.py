@@ -1,13 +1,14 @@
 from pathlib import Path
 from uuid import uuid4
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import json
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
-from .cv_data import CVSession, object_metadata
+from .import_task import run_import_task
+from .cv_data import CVSession, object_metadata, read_cv_table, split_cv
 from .cv_analysis import (PeakSpec, extract_peak, average_cycles, stability, tafel,
                           b_value, diffusion, branch)
 from .cv_analysis import track_peaks
@@ -509,19 +510,23 @@ class CVWindow(W.QMainWindow):
 
     def load_files(self,files):
         if self.job:return
-        self.edit_undo.clear()
+        def read(path, **options):
+            return run_import_task(self, self.queue, f"正在读取 {Path(path).name}", read_cv_table, path, **options)
+
         for path in files:
             try:
-                self.statusBar().showMessage(f"正在读取 {Path(path).name}…")
-                W.QApplication.processEvents(C.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-                W.QApplication.setOverrideCursor(C.Qt.CursorShape.WaitCursor)
-                try:
-                    dialog=CVImportDialog(Path(path),self)
-                finally:
-                    W.QApplication.restoreOverrideCursor()
+                dialog = CVImportDialog(Path(path), self, reader=read)
                 if dialog.exec():
-                    cycles=self.session.add(Path(path),**dialog.parameters())
+                    params = dialog.parameters()
+                    table = dialog.table
+                    cycles = run_import_task(self, self.queue, "正在识别 CV 扫描段", split_cv,
+                                             table, **params)
+                    self.session.commit_import(table, cycles=cycles, **params)
+                    self.edit_undo.clear()
                     self.rebuild_tree(self.checked_ids()+[c.id for c in cycles])
+            except CancelledError:
+                self.statusBar().showMessage("已取消本次导入")
+                break
             except Exception as error:
                 self.error(error)
                 W.QMessageBox.warning(self,"CV 导入失败",str(error))

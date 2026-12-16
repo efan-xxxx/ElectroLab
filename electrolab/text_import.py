@@ -60,9 +60,9 @@ def _decode(payload: bytes) -> tuple[str, str]:
     raise DataError("无法识别文件编码。")
 
 
-def _rows(content: str, delimiter: str):
+def _rows(content: str, delimiter: str, first_line: int):
     if delimiter == "whitespace":
-        return [(n, line.split()) for n, line in enumerate(content.splitlines(), 1)
+        return [(n, line.split()) for n, line in enumerate(content.splitlines(), first_line)
                 if line.strip()]
     reader = csv.reader(io.StringIO(content, newline=""), delimiter=delimiter, strict=True)
     rows = []
@@ -70,8 +70,8 @@ def _rows(content: str, delimiter: str):
     for row in reader:
         if row and (len(row) > 1 or row[0].strip()):
             if start != reader.line_num:
-                raise DataError(f"第 {start} 行包含跨行字段。")
-            rows.append((start, row))
+                raise DataError(f"第 {first_line + start - 1} 行包含跨行字段。")
+            rows.append((first_line + start - 1, row))
         start = reader.line_num + 1
     return rows
 
@@ -91,7 +91,7 @@ class TextImporter:
         return path.suffix.lower() in {".txt", ".csv"}
 
     def read(self, path: Path, *, header: bool | None = None,
-             delimiter: str | None = None) -> RawTable:
+             delimiter: str | None = None, start_line: int = 1) -> RawTable:
         path = Path(path).resolve(strict=True)
         if not self.matches(path):
             raise DataError("请选择 TXT 或 CSV 文件。")
@@ -100,11 +100,22 @@ class TextImporter:
             content, encoding = _decode(payload)
         except UnicodeError as error:
             raise DataError("文件编码损坏。") from error
+        if type(start_line) is not int or start_line < 1:
+            raise DataError("起始行必须是从 1 开始的整数。")
         if content.startswith("CSStudioFile,ID_CV,"):
+            if start_line != 1:
+                raise DataError("专用仪器格式使用自身的数据区标记，请将起始行恢复为 1。")
             from .corrtest_import import read_corrtest
             return read_corrtest(path,payload,content,encoding)
         if re.search(r'^\s*\*FILE_TYPE\s+"RAS_RAW"\s*$', content, re.MULTILINE):
+            if start_line != 1:
+                raise DataError("专用仪器格式使用自身的数据区标记，请将起始行恢复为 1。")
             return _smartlab(path, payload, content, encoding)
+        if start_line > 1:
+            lines = io.StringIO(content, newline="").readlines()
+            if start_line > len(lines) or not lines[start_line - 1].strip():
+                raise DataError("所选起始行为空或超出文件范围。")
+            content = "".join(lines[start_line - 1:])
         if delimiter is None:
             # Prefer the first record's explicit separator over whitespace.
             first = next((line for line in content.splitlines() if line.strip()), "")
@@ -119,7 +130,7 @@ class TextImporter:
                     separators[character] += 1
             delimiter = max(separators, key=separators.get) if any(separators.values()) else "whitespace"
         try:
-            rows = _rows(content, delimiter)
+            rows = _rows(content, delimiter, start_line)
         except csv.Error as error:
             raise DataError(f"分隔文本无效：{error}") from error
         if not rows or len(rows[0][1]) < 2:
@@ -136,6 +147,6 @@ class TextImporter:
         if not data_rows:
             raise DataError("文件没有数据行。")
         source = Source(path, hashlib.sha256(payload).hexdigest(), encoding,
-                        delimiter, header, self.id)
+                        delimiter, header, self.id, start_line=start_line)
         frame = pd.DataFrame([row for _, row in data_rows], columns=headings)
         return RawTable(source, frame, tuple(line for line, _ in data_rows))

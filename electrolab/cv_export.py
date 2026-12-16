@@ -86,7 +86,7 @@ def export_cv(session, ids, analyses, destination, *, library=None, template="bu
                 row_cycles={}
                 row_objects={}
                 for c in session.cycles.values():
-                    if c.source.sha256==raw.source.sha256:
+                    if c.source == raw.source:
                         for row in c.source_rows:
                             row_cycles.setdefault(row,[]).append(str(c.number))
                             row_objects.setdefault(row,[]).append(c.id)
@@ -95,7 +95,7 @@ def export_cv(session, ids, analyses, destination, *, library=None, template="bu
                 original.to_excel(writer,sheet_name=f"Raw_{i}",index=False)
             imports=pd.DataFrame([dict(source=record["source"],sha256=record["sha256"],
                 mapping=json.dumps(record["mapping"],ensure_ascii=False),sample=record["sample"],
-                input_scan_rate=record["rate"]) for record in session.imports if not record.get('removed')])
+                start_line=record["start_line"],header=record["header"],input_scan_rate=record["rate"]) for record in session.imports if not record.get('removed')])
             imports.to_excel(writer,sheet_name="Import_Metadata",index=False)
             pd.DataFrame([dict(CycleID=c.id,Sample=c.sample,Rate_V_s=c.rate,Cycle=c.number,
                 FirstSourceRow=c.source_rows[0],LastSourceRow=c.source_rows[-1],CurrentUnit=c.current_unit,

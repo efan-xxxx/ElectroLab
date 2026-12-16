@@ -97,3 +97,5 @@ export_cv(session, [c.id for c in selected],
 Python 列号从 0 开始。工程中心也可执行 `python -m electrolab project-export existing-result new-result --mode full`。原有 XRD CLI 与模板 API 保持原入口。
 
 参考公式与接口来自 [Gamry 的 CV 说明](https://www.gamry.com/electrochemistry-applications/cv-cyclic-voltammetry/)、[SciPy 线性拟合](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.linregress.html)、[Origin 工程接口](https://docs.originlab.com/originpro/namespaceoriginpro_1_1project.html) 与 [Origin Notes](https://docs.originlab.com/originpro/classoriginpro_1_1notes_1_1Notes.html)。
+
+在 CV 列映射窗口，通用 TXT/CSV 可指定“读取起始行（含表头）”。修改后请核对列映射及预览左侧的原文件行号。点击确定后按当前预览进行分圈。Raw_Data.xlsx 的 Import_Metadata 记录 start_line 和 header。同一文件使用不同读取起始行导入时，各次读取的原始表和分圈引用独立保留。Excel 和 CorrTest 使用各自的解析规则。

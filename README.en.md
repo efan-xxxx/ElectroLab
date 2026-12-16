@@ -4,7 +4,9 @@
 
 [简体中文](README.md) · **English**
 
-Current version: **0.4.0** · Python / PySide6 / NumPy / Pandas / SciPy / PyQtGraph / originpro
+Development version: **0.5.0** · Validated portable build: **0.5.0** · Python / PySide6 / NumPy / Pandas / SciPy / PyQtGraph / originpro
+
+[0.5.0 CV import benchmark on instrument data](tests/reports/CV-IMPORT-PERFORMANCE.md)
 
 ElectroLab Studio connects raw-data import, column mapping, analysis, interactive previews and editable Origin project export. Existing Origin templates provide the basis for publication figures and subsequent editing in Origin.
 
@@ -15,8 +17,8 @@ ElectroLab Studio connects raw-data import, column mapping, analysis, interactiv
 | XRD | TXT/CSV import, SmartLab RAS_RAW recognition, column mapping, multi-curve previews, template binding and Origin export |
 | CV | Multi-sample/multi-rate organization, full cycles, leading/trailing half-cycles, partial segments, manual boundaries and unit correction, undo, overlays and cycle averaging |
 | Kinetics | Peak extraction and manual correction, apparent Tafel fitting, b-value and apparent diffusion-coefficient analysis |
-| Cycling | Battery tables and NDA import, activation stages, reference cycles, retention/decay, coulombic efficiency and sample comparison |
-| Rate capability | Automatic/manual stages, stage statistics, recovery, normalization and replicate-cell mean curves |
+| Cycling | Battery tables and NDA import, reusable column mappings and aggregation settings, activation stages, reference cycles, retention/decay, coulombic efficiency and sample comparison |
+| Rate capability | Automatic/manual stages, line and column plots of capacity by stage, stage statistics, recovery, normalization and replicate-cell mean curves |
 | Templates and UI | OTP/OTPU/OPJU library, multi-layer binding, result summaries, collapsible details, layout persistence and reset |
 
 Complete XPS, Raman, EIS, GITT and figure-assembly workspaces have not been delivered. A template category does not imply that its analysis module is implemented. Battery previews and exports do not draw error bars; standard deviation may remain in statistical tables.
@@ -109,7 +111,7 @@ $env:ELECTROLAB_TEST_ORIGIN = '1'
 .\build.ps1 -InstallDependencies
 
 # Verify the portable build outside the workspace, including actual Origin
-.\tests\verify-release.ps1 -Zip release/ElectroLabStudio-0.4.0-win64.zip -Origin
+.\tests\verify-release.ps1 -Zip release/ElectroLabStudio-0.5.0-win64.zip -Origin
 ```
 
 PyInstaller configuration is in `ElectroLabStudio.spec`; pinned build dependencies are in `packaging/requirements-win64.txt`. Generated files go to `dist/<version>/` and `release/`, which are excluded from the source repository.
@@ -120,7 +122,7 @@ The latest full local regression completed with **105 tests passed**, including 
 
 ## Current limitations
 
-- Generic instrument start-row editing, a unified manual-property editor and complete multi-peak definition management need further work.
+- The XRD and CV workspaces support a manual start line for generic TXT/CSV files. Cycling and rate-capability workspaces also support this for generic text. Start-line editing for other instrument formats, a shared property editor and multi-peak management remain open.
 - Large-file reading and automatic segmentation may block the UI; not all processing and import tasks run in the background.
 - Real rate-capability and replicate-cell workflows still need more instrument-data validation. Their calculations and UI have primarily been tested with synthetic data of known results.
 - Native dual-axis and standalone inset graphs have been verified separately. Combined three-layer dual-axis/inset layouts and independent cross-file inset editing have not been fully validated.

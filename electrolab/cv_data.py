@@ -91,12 +91,19 @@ class CVSession:
     origins: dict = field(default_factory=dict)
     calibrations: dict = field(default_factory=dict)
 
-    def add(self, path, mapping, sample, rate=None, *, header=None):
-        table = read_cv_table(path, header=header)
+    def add(self, path, mapping, sample, rate=None, *, header=None, start_line=1):
+        table = read_cv_table(path, header=header, start_line=start_line)
+        return self.add_table(table, mapping, sample, rate)
+
+    def add_table(self, table, mapping, sample, rate=None):
         cycles = split_cv(table, mapping, sample, rate)
-        self.raw[table.source.sha256] = table
+        return self.commit_import(table, mapping, sample, rate, cycles)
+
+    def commit_import(self, table, mapping, sample, rate, cycles):
+        self.raw[table.source] = table
         self.imports.append(dict(source=str(table.source.path), sha256=table.source.sha256,
                                  mapping=asdict(mapping), sample=sample, rate=rate,
+                                 start_line=table.source.start_line, header=table.source.header,
                                  cycles=[c.id for c in cycles]))
         self.cycles.update((c.id,c) for c in cycles)
         self.automatic.update((c.id,c) for c in cycles)
@@ -164,7 +171,7 @@ class CVSession:
             is_complete=(kind=="full_cycle" and complete is not False) if object_type is not None else (complete if complete is not None else kind=="full_cycle")
             if not is_complete and kind=="full_cycle":kind="partial_segment"
             if complete is True and object_type is None:kind="full_cycle"
-            raw=self.raw[first.source.sha256]
+            raw=self.raw[first.source]
             row_index={r:i for i,r in enumerate(raw.lines)}
             revised.append(replace(first,id=uuid4().hex,number=(number if number is not None else first.number)+offset,
                 rate=rate_mV_s*.001 if rate_mV_s is not None else first.rate,
@@ -198,7 +205,7 @@ class CVSession:
         for mapping in (self.cycles,self.automatic,self.exclusions,self.origins,self.calibrations):
             for key in keys:mapping.pop(key,None)
         for origin in origins:self.imports[origin]['removed']=True
-        retained={c.source.sha256 for c in self.cycles.values()}
+        retained={c.source for c in self.cycles.values()}
         for sha in list(self.raw):
             if sha not in retained:self.raw.pop(sha)
         self.history.append(dict(operation='remove-sources',origins=sorted(origins),objects=sorted(keys)))
@@ -211,7 +218,7 @@ class CVSession:
         if any(self.origins[c.id]!=origin for c in selected):raise DataError("重新识别每次限一个导入来源。")
         record=self.imports[origin]
         mapping=replace(CVMapping(**record["mapping"]),**changes)
-        raw=self.raw[selected[0].source.sha256]
+        raw=self.raw[selected[0].source]
         # Work with the immutable in-memory measurement; a changed disk file is never substituted.
         fresh=split_cv(raw,mapping,record["sample"],record["rate"])
         old=[key for key in self.cycles if self.origins[key]==origin]
@@ -266,10 +273,12 @@ class CVSession:
         return tree
 
 
-def read_cv_table(path, *, header=None):
+def read_cv_table(path, *, header=None, start_line=1):
     path = Path(path).resolve(strict=True)
     if path.suffix.lower() not in (".xlsx", ".xls"):
-        return TextImporter().read(path, header=header)
+        return TextImporter().read(path, header=header, start_line=start_line)
+    if start_line != 1:
+        raise DataError("Excel 读取起始行目前固定为 1。")
     payload = path.read_bytes()
     frame = pd.read_excel(io.BytesIO(payload), header=0 if header is not False else None)
     frame = frame.astype(object).where(frame.notna(), "")
@@ -356,32 +365,43 @@ def split_cv(table, mapping, sample, rate=None):
     e = numeric(table,mapping.potential,"Potential") * scales[mapping.potential_unit]
     factor, current_unit = current_scales[mapping.current_unit]
     current = numeric(table,mapping.current,"Current") * factor
-    if mapping.rate is not None:
-        rates = numeric(table,mapping.rate,"Scan Rate")
-    else:
+    rate_scale = .001 if mapping.rate_unit == "mV/s" else 1.
+    if mapping.rate is None:
         if rate is None or not np.isfinite(rate):
             raise DataError("必须提供扫速列或明确的手动扫速。")
-        rates = np.full(len(e),rate)
-    rates = rates * (.001 if mapping.rate_unit == "mV/s" else 1.)
-    if np.any(rates <= 0):
-        raise DataError("扫速必须大于零。")
-    if mapping.sample is not None:
+        rates = None
+        fixed_rate = rate * rate_scale
+        if fixed_rate <= 0:
+            raise DataError("扫速必须大于零。")
+    else:
+        rates = numeric(table,mapping.rate,"Scan Rate") * rate_scale
+        if np.any(rates <= 0):
+            raise DataError("扫速必须大于零。")
+    if mapping.sample is None:
+        fixed_sample = sample.strip()
+        if not fixed_sample or fixed_sample.lower() == "nan":
+            raise DataError("样品名称不能为空。")
+        samples = None
+    else:
         if not 0 <= mapping.sample < table.frame.shape[1]:
             raise DataError("样品列无效。")
         samples = table.frame.iloc[:,mapping.sample].astype(str).str.strip().to_numpy()
-    else:
-        samples = np.full(len(e),sample.strip())
-    if any(not s or s.lower() == "nan" for s in samples):
-        raise DataError("样品名称不能为空。")
+        if any(not s or s.lower() == "nan" for s in samples):
+            raise DataError("样品名称不能为空。")
     cycle_numbers = numeric(table,mapping.cycle,"Cycle Index") if mapping.cycle is not None else None
     if cycle_numbers is not None and (np.any(cycle_numbers < 0) or np.any(cycle_numbers % 1)):
         raise DataError("圈数标签应为非负整数。")
     groups = {}
-    for index,key in enumerate(zip(samples,rates)):
-        groups.setdefault(key,[]).append(index)
+    if samples is None and rates is None:
+        groups[fixed_sample, fixed_rate] = np.arange(len(e))
+    else:
+        for index in range(len(e)):
+            key = (fixed_sample if samples is None else samples[index],
+                   fixed_rate if rates is None else rates[index])
+            groups.setdefault(key, []).append(index)
     result = []
     for (name,speed), indexes in groups.items():
-        indexes = np.array(indexes)
+        indexes = np.asarray(indexes)
         labels=cycle_numbers[indexes] if cycle_numbers is not None else None
         chunks=[]
         if labels is None:

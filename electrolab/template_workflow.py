@@ -37,7 +37,7 @@ def batch_templates(library, key, targets, files, destination, **options):
         stage = Path(temp) / "batch"
         stage.mkdir()
         for i, path in enumerate(files, 1):
-            bindings = [Binding(load_xrd(Path(path), b.curve.mapping, header=b.curve.source.header),
+            bindings = [Binding(load_xrd(Path(path), b.curve.mapping, header=b.curve.source.header, start_line=b.curve.source.start_line),
                                 b.layer, b.slot, b.sheet) for b in targets]
             render_template(library, key, bindings, stage / f"{i:03d}-{Path(path).stem}", **options)
         stage.rename(destination)
@@ -46,7 +46,7 @@ def batch_templates(library, key, targets, files, destination, **options):
 
 def render_template(library, key, bindings, destination, *, graph=1, formats=("png",),
                     width=1800, dpi=300, mock=False, rescale=False, colors=None,plot_book=None,layer_axis_labels=None,
-                    omit_y_errors=False):
+                    omit_y_errors=False,require_columns=False,stage_labels=None):
     """Layer, curve and graph numbers are one-based. Column mappings remain zero-based."""
     destination = Path(destination).resolve()
     bindings = tuple(bindings)
@@ -65,6 +65,8 @@ def render_template(library, key, bindings, destination, *, graph=1, formats=("p
         folder = Path(temp)
         if key in ("builtin-cv","builtin-battery"):
             template, metadata = Path("line"), {"id":key,"name":"Origin built-in line"}
+        elif key=="builtin-column":
+            template, metadata = Path("column"), {"id":key,"name":"Origin built-in column"}
         else:
             template, metadata = library.instance(key, folder)
         stage = folder / "result"
@@ -94,7 +96,7 @@ def render_template(library, key, bindings, destination, *, graph=1, formats=("p
         request = dict(operation="template", template=str(template), directory=str(stage),
                        plot_book=plot_book,
                        layer_axis_labels=layer_axis_labels,
-                       omit_y_errors=omit_y_errors,
+                       omit_y_errors=omit_y_errors, require_columns=require_columns, stage_labels=stage_labels or [],
                        graph=graph, bindings=arrays, formats=formats, width=width, dpi=dpi, rescale=rescale)
         if key == "builtin-cv":
             request["axis_labels"] = ["Potential (V)", f"Current ({bindings[0].curve.mapping.y_unit})"]

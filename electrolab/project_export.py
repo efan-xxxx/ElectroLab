@@ -35,13 +35,15 @@ def export_project(bundle, destination, mode="full", tables=(), *, grouped=False
         sources = [record.get("source")] + [b.get("source") for b in record.get("bindings", [])]
         seen = set()
         for source in filter(None, sources):
-            if source["path"] in seen:
+            read_key = (source["path"], source.get("start_line", 1), source["header"], source["delimiter"])
+            if read_key in seen:
                 continue
-            seen.add(source["path"])
+            seen.add(read_key)
             path = Path(source["path"])
             if hashlib.sha256(path.read_bytes()).hexdigest() != source["sha256"]:
                 raise ValueError(f"原始文件已改变，无法导出匹配的原始表。{path}")
-            raw = TextImporter().read(path, header=source["header"], delimiter=source["delimiter"])
+            raw = TextImporter().read(path, header=source["header"], delimiter=source["delimiter"],
+                                      start_line=source.get("start_line", 1))
             sheets.append(table_payload(f"Raw {path.name}", raw.frame))
         if (bundle / "curve.csv").exists():
             import pandas as pd

@@ -13,8 +13,8 @@ from .xrd import XrdAnalysis
 
 
 def load_xrd(path: Path, mapping: ColumnMapping, *, sample: Sample | None = None,
-             header: bool | None = None) -> Curve:
-    table = TextImporter().read(path, header=header)
+             header: bool | None = None, start_line: int = 1) -> Curve:
+    table = TextImporter().read(path, header=header, start_line=start_line)
     name = table.source.path.stem
     return XrdAnalysis().run(table, mapping=mapping, sample=sample or Sample(name, name))
 

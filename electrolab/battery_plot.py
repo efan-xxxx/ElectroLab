@@ -1,5 +1,5 @@
 """One scientific plot plan shared by preview, Excel and Origin publication."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import numpy as np
 import pandas as pd
@@ -15,6 +15,30 @@ class BatteryPlotPlan:
     y_label: str
     x_unit: str
     y_unit: str
+    labels: list = field(default_factory=list)
+
+
+def rate_stage_labels(table, results):
+    """One label per shared interval, positioned from the actually displayed data."""
+    if results is None or "stage" not in results:
+        raise DataError("阶段标注需要已确认的倍率统计。")
+    schedules = {}
+    for key, part in results.groupby(["sample","cell"], sort=False):
+        schedules[key] = list(part[["stage","start_cycle","end_cycle","rate"]].itertuples(index=False,name=None))
+    keys = list(table.groupby(["sample","cell"],sort=False).groups)
+    schedule = schedules.get(keys[0])
+    if not schedule or any(schedules.get(key) != schedule for key in keys):
+        raise DataError("所选电池的倍率或阶段边界不同。请单独标注，或选择普通容量曲线对比。")
+    span = table.y.max() - table.y.min()
+    padding = .04 * (span or abs(table.y.max()) or 1)
+    labels = []
+    for stage, start, end, rate in schedule:
+        part = table.loc[table.x.between(start,end) & table.y.notna()]
+        if not part.empty:
+            labels.append(dict(stage=int(stage), start_cycle=int(start), end_cycle=int(end),
+                               rate=float(rate), text=f"{rate:g} C",
+                               x=float((part.x.min()+part.x.max())/2), y=float(part.y.max()+padding)))
+    return labels
 
 
 def battery_plot_plan(frames, results, *, mode='capacity', capacity='discharge', reference=1,
@@ -24,7 +48,7 @@ def battery_plot_plan(frames, results, *, mode='capacity', capacity='discharge',
     Stage plots retain stage order, including repeated rates. Sample SD uses ddof=1;
     count=1 leaves SD undefined. SD is tabular metadata only; no error bars.
     """
-    if mode not in ('capacity','retention','replicate','stage_mean','stage_retention','stage_replicate'):
+    if mode not in ('capacity','rate_labels','retention','replicate','stage_mean','stage_bar','stage_retention','stage_replicate'):
         raise DataError('未知电池绘图模式。')
     if not frames:raise DataError('请选择绘图数据。')
     frame=pd.concat(frames,ignore_index=True)
@@ -93,4 +117,5 @@ def battery_plot_plan(frames, results, *, mode='capacity', capacity='discharge',
     table['alignment']='stage_order' if stage_mode else 'original_cycle'
     return BatteryPlotPlan(mode,table,'Rate stage number' if stage_mode else 'Cycle number',
         'Capacity retention (%)' if mode in ('retention','stage_retention') else f'Capacity ({unit})',
-        'stage' if stage_mode else 'cycle','%' if mode in ('retention','stage_retention') else unit)
+        'stage' if stage_mode else 'cycle','%' if mode in ('retention','stage_retention') else unit,
+        rate_stage_labels(table,results) if mode=='rate_labels' else [])

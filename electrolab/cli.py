@@ -31,6 +31,7 @@ def main(argv=None) -> int:
     export.add_argument("output", type=Path, help="new output directory")
     export.add_argument("--x", type=int, required=True, help="1-based X column")
     export.add_argument("--y", type=int, required=True, help="1-based Y column")
+    export.add_argument("--start-line", type=int, default=1, help="通用文本首行（含可选表头），从 1 开始")
     export.add_argument("--header", choices=["auto", "yes", "no"], default="auto")
     export.add_argument("--sample")
     export.add_argument("--x-unit", default="deg")
@@ -70,7 +71,7 @@ def main(argv=None) -> int:
                     source = args.recipe.parent / b["file"]
                     name = b.get("sample", source.stem)
                     mapping = ColumnMapping(b["x"]-1, b["y"]-1, b.get("x_unit","deg"), b.get("y_unit",""))
-                    curve = load_xrd(source, mapping, header=b.get("header"), sample=Sample(name,name))
+                    curve = load_xrd(source, mapping, header=b.get("header"), start_line=b.get("start_line", 1), sample=Sample(name,name))
                     items.append(Binding(curve, b.get("layer",1), b.get("slot",1), b.get("sheet",name)))
                 print(render_template(library, recipe["template"], items, args.output, mock=args.mock,
                                       **recipe.get("options", {})))
@@ -86,7 +87,7 @@ def main(argv=None) -> int:
                           args.line_width, args.export_width)
         sample = Sample(args.sample, args.sample) if args.sample else None
         curve = load_xrd(args.source, mapping, sample=sample,
-                         header={"auto": None, "yes": True, "no": False}[args.header])
+                         start_line=args.start_line, header={"auto": None, "yes": True, "no": False}[args.header])
         backend = OriginBackend() if args.backend == "origin" else MockBackend()
         print(export_xrd(curve, style, args.output, backend))
     except (OSError, RuntimeError, ValueError, ImportError, KeyError, TypeError) as error:

@@ -4,7 +4,9 @@
 
 **简体中文** · [English](README.en.md)
 
-当前版本：**0.4.0** · Python / PySide6 / NumPy / Pandas / SciPy / PyQtGraph / originpro
+源码开发版本：**0.5.0** · 已验收的便携版：**0.5.0** · Python / PySide6 / NumPy / Pandas / SciPy / PyQtGraph / originpro
+
+[0.5.0 真实 CV 导入性能记录](tests/reports/CV-IMPORT-PERFORMANCE.md)
 
 ElectroLab Studio 将原始数据导入、列映射、分析、交互预览和可编辑 Origin 工程导出连接起来。软件以用户已有的 Origin 模板为绘图基础，保留科研人员熟悉的绘图与后续编辑方式。
 
@@ -15,8 +17,8 @@ ElectroLab Studio 将原始数据导入、列映射、分析、交互预览和�
 | XRD | TXT/CSV 导入、SmartLab RAS_RAW 识别、列映射、多曲线预览、模板绑定与 Origin 导出 |
 | CV | 多样品/多扫速组织、完整圈/首尾半圈/部分扫描段、人工边界与单位修正、撤销、圈叠加与平均 |
 | 动力学 | 峰提取与手动校正、表观 Tafel 拟合、b 值及表观扩散系数计算 |
-| 长循环 | 电池表格与 NDA 导入、活化阶段、参考圈、容量保持率/衰减率、库仑效率及多样品比较 |
-| 倍率性能 | 自动或手动阶段划分、阶段统计、恢复率、归一化和重复电池均值曲线 |
+| 长循环 | 电池表格与 NDA 导入、可复用的列映射与统计协议模板、活化阶段、参考圈、容量保持率/衰减率、库仑效率及多样品比较 |
+| 倍率性能 | 自动或手动阶段划分、阶段容量折线图和柱状图、阶段统计、恢复率、归一化和重复电池均值曲线 |
 | 模板与工作区 | OTP/OTPU/OPJU 模板库、多图层绑定、结果摘要、可折叠明细、布局记忆与重置 |
 
 XPS、Raman、EIS、GITT 和论文组图等完整工作区尚未交付；模板分类名称不代表对应分析模块已经实现。当前电池预览与导出不绘制误差棒，标准差可作为统计表字段保留。
@@ -109,7 +111,7 @@ $env:ELECTROLAB_TEST_ORIGIN = '1'
 .\build.ps1 -InstallDependencies
 
 # 在工作区外验证便携包，包括真实 Origin
-.\tests\verify-release.ps1 -Zip release/ElectroLabStudio-0.4.0-win64.zip -Origin
+.\tests\verify-release.ps1 -Zip release/ElectroLabStudio-0.5.0-win64.zip -Origin
 ```
 
 构建配置为 `ElectroLabStudio.spec`，固定依赖在 `packaging/requirements-win64.txt`。构建产物位于 `dist/<版本>/` 和 `release/`；这些目录不属于源码仓库内容。
@@ -120,7 +122,7 @@ $env:ELECTROLAB_TEST_ORIGIN = '1'
 
 ## 当前限制
 
-- 通用仪器起始行编辑、统一人工属性编辑器及完整多峰定义管理仍需完善。
+- XRD 和 CV 的通用 TXT/CSV 已支持手动指定读取起始行。长循环和倍率工作区也支持指定通用文本起始行。其他仪器格式的起始行编辑、统一属性编辑器及完整多峰管理仍需完善。
 - 大文件读取/自动分割可能阻塞界面，尚未实现所有计算与读取任务后台化。
 - 真实倍率和重复电池工作流仍缺充分的仪器数据验收；对应数值与界面目前主要使用已知结果的合成数据验证。
 - 双轴和单独 inset 已分别验证；同时包含双轴与 inset 的三图层组合、跨文件独立 inset 编辑仍未完整验收。

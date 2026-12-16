@@ -20,6 +20,7 @@ class Dataset:
     mapping: ColumnMapping = field(default_factory=lambda: ColumnMapping(0, 1))
     sample_name: str = ""
     header: bool | None = None
+    start_line: int = 1
     status: str = "已导入"
     error: str = ""
 

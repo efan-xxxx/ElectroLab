@@ -17,3 +17,5 @@
 ## 启动
 
 便携版解压 `release/ElectroLabStudio-0.2.1-win64.zip` 后双击其中的 EXE。开发工作区的应用位于 `dist/0.2.1/ElectroLabStudio/ElectroLabStudio.exe`。重新构建运行 `./build.ps1`，输出目录按版本分开。CLI 与 Python API 保持原入口，SmartLab 可以通过 `load_xrd` 或 CLI export 读取。
+
+通用 TXT/CSV 含有额外仪器说明时，可在 XRD 工作区选中该文件，展开右侧“高级设置”，将“读取起始行”改为表头或第一条数据的原文件行号。表头识别作用于所选行。每个文件独立保存本次设置，修改后需重新绑定该文件的模板曲线。命令行 export 支持 --start-line，Python load_xrd 支持 start_line。SmartLab 与 CorrTest 继续按仪器标记解析。

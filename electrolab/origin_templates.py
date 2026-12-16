@@ -101,10 +101,16 @@ def instantiate(op, request):
                 raise RuntimeError("模板无法接收 XY 数据。")
         else:
             raise ValueError("新增曲线请从现有曲线之后连续编号。")
+        if request.get("require_columns") and layers[layer_index].get_int(f"plot{slot+1}.pid") != 203:
+            raise ValueError("阶段柱状图需要 Origin 柱状图模板，请选择内置图或原生 Column 模板。")
         if b.get("color"):
             group[slot].color = b["color"]
         actual.append(dict(layer=b["layer"], slot=b["slot"], sheet=sheet.lt_range(),
                            x_column=col+1, y_column=col+2,y_error_column=col+3 if has_error else None))
+    if template == Path("column") and request.get("require_columns"):
+        if len(plots[0]) > 1:
+            layers[0].group()
+        page.lt_exec("legend -r;")
     if request["rescale"]:
         for index in sorted({b["layer"] - 1 for b in request["bindings"]}):
             layers[index].rescale()
@@ -114,6 +120,13 @@ def instantiate(op, request):
     for number,titles in (request.get('layer_axis_labels') or {}).items():
         layer=layers[int(number)-1]
         layer.axis('x').title=titles[0];layer.axis('y').title=titles[1]
+    for spec in request.get("stage_labels", []):
+        label = layers[0].add_label(spec["text"])
+        if label is None:
+            raise RuntimeError("Origin 无法创建倍率标注。")
+        label.set_int("attach",2)
+        label.set_float("x",spec["x"])
+        label.set_float("y",spec["y"])
     page.activate()
     if not op.save(str(directory / "xrd.opju")):
         raise RuntimeError("Origin 保存模板实例失败。")

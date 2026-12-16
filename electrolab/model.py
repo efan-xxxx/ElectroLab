@@ -25,6 +25,7 @@ class Source:
     header: bool
     importer: str
     version: int = 1
+    start_line: int = 1
 
 
 @dataclass(frozen=True)

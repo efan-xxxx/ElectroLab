@@ -1,18 +1,23 @@
 """Shared, functional cycling/rate workspace using the battery API and common Origin bridge."""
 from pathlib import Path
 from uuid import uuid4
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
 from math import isfinite
+import json
 import pandas as pd
 import pyqtgraph as pg
 from PySide6 import QtCore as C,QtWidgets as W
 from .battery_data import BatteryMapping,BatteryData,read_battery_tables
 from .battery_analysis import cycling_view,cycling_statistics,current_to_rate,rate_stages,rate_statistics,recovery_percent
 from .battery_export import export_battery
+from .battery_presets import BatteryPresets,BatteryWorkflows
+from .neware_adapter import infer,unit
+from sqlite3 import Error as DatabaseError
 from .battery_plot import battery_plot_plan
 from .export_control import ExportControl
+from .import_task import run_import_task
 from .template_library import TemplateLibrary
 from .workspace_view import LIGHT,button
 from .analysis_widgets import ResultsDrawer,configure_splitter,polish_workspace,SectionedForm
@@ -23,44 +28,164 @@ class BatteryImportDialog(W.QDialog):
         super().__init__(parent);self.raw=raw;self.setWindowTitle('电池数据映射 · '+name)
         self.resize(680,780);layout=W.QVBoxLayout(self);scroll=W.QScrollArea();scroll.setWidgetResizable(True)
         page=W.QWidget();form=W.QFormLayout(page);scroll.setWidget(page);layout.addWidget(scroll)
-        self.sample=W.QLineEdit(name);self.cell=W.QLineEdit('Cell 1')
+        instrument=raw.metadata.get('instrument',{})
+        self.sample=W.QLineEdit(str(instrument.get('remarks') or name));self.cell=W.QLineEdit(str(instrument.get('channel') or 'Cell 1'))
         form.addRow('样品显示名',self.sample);form.addRow('电池编号',self.cell)
+        self.file_mass=W.QLineEdit(str(instrument.get('active_mass_mg') or ''))
+        form.addRow(f"活性质量 mg（原文件：{instrument.get('active_mass_mg','未提供')}）",self.file_mass)
+        self.nominal=W.QLineEdit(str(instrument.get('nominal_mAh') or ''))
+        form.addRow(f"标称容量 mAh（原文件：{instrument.get('nominal_mAh','未提供')}）",self.nominal)
         self.fields={}
         titles={'cycle':'原始循环编号','charge':'充电容量','discharge':'放电容量','status':'工步状态',
                 'step':'工步标识','current':'电流','rate':'倍率 C','efficiency':'库仑效率 %',
                 'sample_column':'样品名称列','cell_column':'电池编号列'}
-        aliases={'cycle':['Cycle','循环序号','循环号'],'charge':['Charge_Capacity(mAh)','充电容量(mAh)'],
-                 'discharge':['Discharge_Capacity(mAh)','放电容量(mAh)'],'status':['Status','状态'],
-                 'step':['Step','工步序号'],'current':['Current(mA)','电流(mA)'],'rate':['C-rate','倍率'],
-                 'efficiency':['库仑效率(%)','CE(%)'],'sample_column':['Sample'],'cell_column':['Cell']}
-        for key in aliases:
+        detected=infer(raw.frame.columns)
+        if raw.source.importer=='neware-nda' and 'Step' in raw.frame:
+            detected['step']='Step'
+        for key in titles:
             box=W.QComboBox();box.addItem('无 / 手动指定',None)
             for col in raw.frame:box.addItem(str(col),col)
-            for alias in aliases[key]:
-                if alias in raw.frame:box.setCurrentIndex(box.findData(alias));break
+            if detected.get(key):box.setCurrentIndex(box.findData(detected[key]))
             self.fields[key]=box;form.addRow(titles[key],box)
         self.mode=W.QComboBox();self.mode.addItems(['循环统计','原始/工步记录'])
-        self.mode.setCurrentIndex(1 if raw.source.importer=='neware-nda' else 0)
+        self.mode.setCurrentIndex(int(raw.metadata.get('layer') in ('records','steps') or bool(detected.get('status'))))
         self.aggregation=W.QComboBox()
+        self.rule=W.QComboBox()
+        for label,value in [('保留仪器原始圈号','instrument'),('充电开始新圈','charge_first'),('放电开始新圈','discharge_first')]:self.rule.addItem(label,value)
+        form.addRow('循环统计方式',self.rule)
         for text,value in [('记录模式必须确认容量计数协议',None),('圈内累计容量取最大值','cycle_max'),('独立工步容量相加','step_sum')]:self.aggregation.addItem(text,value)
         self.ce=W.QComboBox()
         for text,value in [('仅使用已有 CE，不自动推算',None),('放电容量 / 充电容量','discharge/charge'),('充电容量 / 放电容量','charge/discharge')]:self.ce.addItem(text,value)
         self.unit=W.QComboBox();self.unit.addItems(['mAh','Ah','mAh/g','Ah/g'])
         self.current_unit=W.QComboBox();self.current_unit.addItems(['mA','A','uA','mA/g','A/g'])
+        capacities=[unit(detected[k],True) for k in ('charge','discharge') if detected.get(k)]
+        current_unit=unit(detected.get('current',''),False)
+        self.auto_ready=bool(detected.get('cycle') and capacities and all(capacities) and len(set(capacities))==1
+                             and (not detected.get('current') or current_unit)
+                             and (not detected.get('efficiency') or '%' in str(detected['efficiency'])))
+        if capacities and capacities[0]:self.unit.setCurrentText(capacities[0])
+        if current_unit:self.current_unit.setCurrentText(current_unit)
+        if self.mode.currentIndex():
+            protocol=raw.metadata.get('aggregation')
+            self.aggregation.setCurrentIndex(max(0,self.aggregation.findData(protocol)))
+            self.auto_ready &= bool(protocol)
+        self.mapping_note=W.QLabel(f'已读取 {len(raw.frame):,} 行 · 表头识别结果可修改。')
+        if raw.warnings:
+            note=W.QLabel('\n'.join(raw.warnings));note.setWordWrap(True);form.insertRow(0,note)
+        form.insertRow(0,self.mapping_note)
         for title,widget in [('数据模式',self.mode),('容量计数协议',self.aggregation),('CE 口径',self.ce),('容量单位',self.unit),('电流单位',self.current_unit)]:form.addRow(title,widget)
+        self.presets = BatteryPresets()
+        self.applied_preset = None
+        self.preset = W.QComboBox()
+        self.preset.addItem("选择已存模板", None)
+        try:
+            self.preset.addItems(self.presets.names())
+        except (OSError, DatabaseError) as error:
+            self.preset.setToolTip(str(error))
+        actions = W.QHBoxLayout()
+        actions.addWidget(self.preset, 1)
+        for title, action in (("应用", self.apply_selected_preset), ("另存模板", self.save_preset), ("删除", self.remove_preset)):
+            control = W.QPushButton(title)
+            control.clicked.connect(action)
+            actions.addWidget(control)
+        form.insertRow(0, "列映射模板", actions)
         preview=W.QPlainTextEdit(readOnly=True);preview.setPlainText(raw.frame.head(8).to_string(index=False));preview.setMaximumHeight(150);form.addRow(preview)
         buttons=W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok|W.QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
 
-    def dataset(self):
+    def preset_settings(self):
+        data, options = self.parameters()
+        if options["mode"] == "records":
+            if not data.mapping.status or not options["aggregation"]:
+                raise ValueError("记录模式需要映射状态列并确认容量计数协议。")
+            if options["aggregation"] == "step_sum" and not data.mapping.step:
+                raise ValueError("按工步累计须指定工步列。")
+        return dict(columns={name: box.currentData() for name, box in self.fields.items()},
+                    capacity_unit=data.mapping.capacity_unit, current_unit=data.mapping.current_unit,
+                    **options)
+
+    def save_preset(self):
+        name, ok = W.QInputDialog.getText(self, "保存列映射模板", "模板名称")
+        if not ok:
+            return
+        try:
+            name = name.strip()
+            self.presets.save(name, self.preset_settings())
+            self.preset.addItem(name)
+            self.preset.setCurrentIndex(self.preset.count()-1)
+        except (OSError, ValueError, DatabaseError) as error:
+            W.QMessageBox.warning(self, "无法保存模板", str(error))
+
+    def remove_preset(self):
+        index = self.preset.currentIndex()
+        if index <= 0:
+            return
+        name = self.preset.currentText()
+        if W.QMessageBox.question(self, "删除列映射模板", f"从模板库删除「{name}」？",
+                                  W.QMessageBox.Yes | W.QMessageBox.No,
+                                  W.QMessageBox.No) != W.QMessageBox.Yes:
+            return
+        try:
+            self.presets.remove(name)
+            self.preset.removeItem(index)
+            self.preset.setCurrentIndex(0)
+        except (OSError, DatabaseError) as error:
+            W.QMessageBox.warning(self, "无法删除模板", str(error))
+
+    def apply_selected_preset(self):
+        if self.preset.currentIndex() <= 0:
+            return
+        try:
+            self.apply_preset(self.preset.currentText())
+        except (OSError, ValueError, DatabaseError) as error:
+            W.QMessageBox.warning(self, "无法应用模板", str(error))
+
+    def apply_preset(self, name):
+        settings = self.presets.read(name)
+        self.apply_settings(settings,name)
+
+    def apply_settings(self,settings,name):
+        controls = []
+        for field, box in self.fields.items():
+            column = settings["columns"][field]
+            matches = [i for i in range(box.count()) if box.itemData(i) == column]
+            if len(matches) != 1:
+                raise ValueError(f"模板列「{column}」缺失或不唯一，请核对当前文件。")
+            controls.append((box, matches[0]))
+        controls.extend(((self.unit, self.unit.findText(settings["capacity_unit"])),
+                         (self.current_unit, self.current_unit.findText(settings["current_unit"])),
+                         (self.mode, ["summary", "records"].index(settings["mode"])),
+                         (self.rule,self.rule.findData(settings.get('cycle_rule','instrument'))),
+                         (self.aggregation, self.aggregation.findData(settings["aggregation"])),
+                         (self.ce, self.ce.findData(settings["ce_ratio"]))))
+        if any(index < 0 for _, index in controls):
+            raise ValueError("模板中的单位或协议与当前工作区不兼容。")
+        for box, index in controls:
+            box.setCurrentIndex(index)
+        self.applied_preset = name
+
+    def parameters(self):
         if not self.sample.text().strip() or not self.cell.text().strip():raise ValueError('样品和电池编号必填。')
         if self.fields['cycle'].currentData() is None:raise ValueError('必须明确映射原始循环编号，不能用工步号代替。')
         mapping=BatteryMapping(**{key:box.currentData() for key,box in self.fields.items()},
                                capacity_unit=self.unit.currentText(),current_unit=self.current_unit.currentText())
         data=BatteryData(self.raw,mapping,self.sample.text().strip(),self.cell.text().strip())
+        mass=float(self.file_mass.text()) if self.file_mass.text().strip() else None
+        if mass is not None and (not isfinite(mass) or mass<=0):raise ValueError('活性质量必须为正且有限。')
+        data.mass_mg=mass
+        nominal=float(self.nominal.text()) if self.nominal.text().strip() else None
+        if nominal is not None and (not isfinite(nominal) or nominal<=0):raise ValueError('标称容量须为正且有限的 mAh。')
+        data.nominal_mAh=nominal
+        data.history.append(dict(operation='column_mapping',detected=infer(self.raw.frame.columns),
+                                 selected={k:v.currentData() for k,v in self.fields.items()},parser_warnings=list(self.raw.warnings),
+                                 instrument={k:v for k,v in self.raw.metadata.get('instrument',{}).items() if not isinstance(v,dict)},mass_mg=mass,nominal_mAh=nominal,
+                                 mass_source='instrument' if mass==self.raw.metadata.get('instrument',{}).get('active_mass_mg') else 'manual'))
         options=dict(mode='records' if self.mode.currentIndex() else 'summary',
                      aggregation=self.aggregation.currentData(),ce_ratio=self.ce.currentData())
-        return data,data.cycles(**options),options
+        if self.rule.currentData()!='instrument':options['cycle_rule']=self.rule.currentData()
+        if self.applied_preset:
+            data.history.append(dict(operation="apply_import_preset", name=self.applied_preset))
+        return data, options
 
 
 class BatteryWindow(W.QMainWindow):
@@ -123,9 +248,20 @@ class BatteryWindow(W.QMainWindow):
         self.stage_add_button=button('添加人工阶段',self.add_stage);form.addRow(self.stage_add_button)
         self.initial=W.QLineEdit('1');form.addRow('恢复率初始阶段编号',self.initial)
         self.recovery=W.QLineEdit();form.addRow('恢复阶段编号（可留空）',self.recovery)
-        self.templates=W.QComboBox();self.templates.addItem('Origin 内置容量曲线','line')
+        self.templates=W.QComboBox();self.templates.addItem('Origin 内置图（随绘图内容）','line')
         for t in self.library.list():self.templates.addItem(f'{t.name} · {t.category}',t.id)
         form.addRow('Origin 模板',self.templates)
+        self.workflows=BatteryWorkflows()
+        self.workflow=W.QComboBox();self.workflow.addItem('当前设置',None)
+        for name in self.workflows.names():
+            if not name.startswith('@'):self.workflow.addItem(name,name)
+        self.workflow.activated.connect(lambda _:self.workflow_action('应用'))
+        form.addRow('工作流预设',self.workflow)
+        manage=W.QToolButton();manage.setText('管理工作流');manage.setPopupMode(W.QToolButton.InstantPopup)
+        menu=W.QMenu(manage)
+        for action in ('沿用上次','另存 / 复制','更新','设为默认','删除','导入','导出','恢复默认'):
+            menu.addAction(action,lambda checked=False,a=action:self.workflow_action(a))
+        manage.setMenu(menu);form.addRow(manage)
         self.rescale=W.QCheckBox('按数据重算 Origin 坐标范围');self.rescale.setChecked(True)
         self.templates.currentIndexChanged.connect(lambda *_:self.rescale.setChecked(self.templates.currentData()=='line'))
         form.addRow(self.rescale)
@@ -138,11 +274,86 @@ class BatteryWindow(W.QMainWindow):
         for field in (self.activation,self.reference,self.end,self.exclude,self.reason,self.mass,self.baseline,self.last_n,self.initial,self.recovery):field.textChanged.connect(self.invalidate)
         self.mode.currentIndexChanged.connect(self.invalidate);self.capacity.currentIndexChanged.connect(self.invalidate)
         self.mode.currentIndexChanged.connect(self.update_mode_fields);self.update_mode_fields()
-        self.form=SectionedForm(scroll,form,[('分析',set()),('数据与单位',{self.mass,self.specific_capacity,self.baseline}),
-            ('Origin 绘图',{self.templates,self.rescale,self.dual_axis,self.inset,hint})])
+        self.form=SectionedForm(scroll,form,[('绘图',set()),('高级设置',{self.activation,self.reference,self.end,self.exclude,self.reason,self.last_n,self.rate_tolerance,self.rate_absolute,self.manual_stages,self.stage_add_button,self.initial,self.recovery,self.dual_axis,self.inset,self.rescale,hint}),
+            ('数据与单位',{self.mass,self.specific_capacity,self.baseline})])
+        self.refresh_timer=C.QTimer(self);self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.timeout.connect(self.refresh_selection)
         self.update_mode_fields()
         configure_splitter(split)
         polish_workspace(self,'电池性能工作站')
+        self.restore_workflow()
+        self.mode.currentIndexChanged.connect(self.restore_workflow)
+
+    workflow_text=('activation','reference','end','last_n','rate_tolerance','rate_absolute','initial','recovery')
+    workflow_checks=('rescale','dual_axis','inset')
+    workflow_choices=('capacity','plot_mode','templates')
+
+    def settings_snapshot(self):
+        settings={n:getattr(self,n).text() for n in self.workflow_text}
+        settings.update({n:getattr(self,n).isChecked() for n in self.workflow_checks})
+        settings.update({n:getattr(self,n).currentData() for n in self.workflow_choices})
+        return dict(schema=1,task=self.mode.currentIndex(),options=settings,
+                    mapping=getattr(self,'workflow_mapping',None))
+
+    def apply_workflow(self,settings):
+        if settings.get('schema')!=1 or settings.get('task')!=self.mode.currentIndex():raise ValueError('此预设与当前绘图任务不匹配。')
+        options=settings['options']
+        for name in self.workflow_choices:
+            if name not in options:continue
+            box=getattr(self,name)
+            if box.findData(options[name])<0:raise ValueError(f'预设选项 {name} 不存在，请核对绘图任务或重新注册 Origin 模板。')
+        for name in self.workflow_choices:
+            if name in options:
+                box=getattr(self,name);box.setCurrentIndex(box.findData(options[name]))
+        for name in self.workflow_text:
+            if name in options:getattr(self,name).setText(str(options[name]))
+        for name in self.workflow_checks:
+            if name in options:getattr(self,name).setChecked(options[name] is True)
+        self.workflow_mapping=settings.get('mapping')
+        self.invalidate()
+
+    def restore_workflow(self,*_):
+        self.workflow_mapping=None
+        store=self.workflows;task=self.mode.currentIndex()
+        default=store.optional(f'@default:{task}')
+        settings=(store.optional(default) if default else None) or store.optional(f'@last:{task}')
+        if settings:
+            try:self.apply_workflow(settings)
+            except ValueError as error:self.statusBar().showMessage(str(error))
+
+    def workflow_action(self,action):
+        store=self.workflows;name=self.workflow.currentData();task=self.mode.currentIndex()
+        try:
+            if action=='恢复默认':
+                self.reset_parameters();self.capacity.setCurrentIndex(0);self.templates.setCurrentIndex(0)
+                self.rescale.setChecked(True);self.workflow_mapping=None;self.workflow.setCurrentIndex(0)
+                store.put(f'@default:{task}',None);store.put(f'@last:{task}',self.settings_snapshot());return
+            if action=='沿用上次':
+                settings=store.optional(f'@last:{task}')
+                if not settings:raise ValueError('此任务尚无成功记录。')
+                self.apply_workflow(settings);return
+            if action=='导入':
+                path,_=W.QFileDialog.getOpenFileName(self,'导入工作流','','JSON (*.json)')
+                if not path:return
+                self.apply_workflow(json.loads(Path(path).read_text(encoding='utf-8-sig')))
+                action='另存 / 复制'
+            if action=='另存 / 复制':
+                name,ok=W.QInputDialog.getText(self,'保存工作流','新预设名称')
+                if not ok:return
+                name=name.strip()
+                if not name or name.startswith('@'):raise ValueError('请输入有效名称。')
+                store.save(name,self.settings_snapshot());self.workflow.addItem(name,name);self.workflow.setCurrentText(name);return
+            if not name:return
+            if action=='应用':self.apply_workflow(store.read(name))
+            elif action=='更新':store.put(name,self.settings_snapshot())
+            elif action=='设为默认':
+                self.apply_workflow(store.read(name));store.put(f'@default:{task}',name)
+            elif action=='删除' and W.QMessageBox.question(self,'删除预设',name)==W.QMessageBox.Yes:
+                store.remove(name);self.workflow.removeItem(self.workflow.currentIndex())
+            elif action=='导出':
+                path,_=W.QFileDialog.getSaveFileName(self,'导出工作流',name+'.json','JSON (*.json)')
+                if path:Path(path).write_text(json.dumps(store.read(name),ensure_ascii=False,indent=2),encoding='utf-8')
+        except (ValueError,KeyError,OSError,DatabaseError,TypeError) as error:W.QMessageBox.warning(self,'工作流预设',str(error))
 
     def update_mode_fields(self,*_):
         rate=bool(self.mode.currentIndex())
@@ -150,7 +361,7 @@ class BatteryWindow(W.QMainWindow):
         with C.QSignalBlocker(self.plot_mode):
             self.plot_mode.clear()
             choices=[('容量–原始圈号','capacity'),('容量保持率–原始圈号','retention'),('重复电池均值','replicate')]
-            if rate:choices=[('容量–原始圈号','capacity'),('各倍率阶段统计容量','stage_mean'),('阶段归一化容量保持率','stage_retention'),('重复电池阶段均值（按阶段序号对齐）','stage_replicate')]
+            if rate:choices=[('容量–原始圈号','capacity'),('容量–原始圈号 · 标注倍率阶段','rate_labels'),('阶段统计容量 · 折线图','stage_mean'),('阶段统计容量 · 柱状图','stage_bar'),('阶段归一化容量保持率','stage_retention'),('重复电池阶段均值（按阶段序号对齐）','stage_replicate')]
             for title,value in choices:self.plot_mode.addItem(title,value)
             self.plot_mode.setCurrentIndex(max(0,self.plot_mode.findData(previous)))
         self.setWindowTitle('ElectroLab Studio · '+('Rate Capability Analysis Center' if rate else 'Cycling Analysis Center'))
@@ -161,6 +372,10 @@ class BatteryWindow(W.QMainWindow):
     def invalidate(self,*_):
         self.results=None;self.views=[];self.plot_plan=None;self.result_table.setRowCount(0);self.plot_table.setRowCount(0);self.plot.clear();self.ce_view.clear();self.inset_plot.clear();self.inset_plot.hide()
         self.statusBar().showMessage('数据或参数已改变，待重新计算')
+        if hasattr(self,'refresh_timer'):self.refresh_timer.start(350)
+
+    def refresh_selection(self):
+        if not self.job and not self.closed and self.ids():self.calculate()
 
     @staticmethod
     def fill(table,frame):
@@ -170,7 +385,7 @@ class BatteryWindow(W.QMainWindow):
                 'max_cycle':'最大容量圈','efficiency':'库仑效率 %','cycle':'原始圈号','phase':'测试阶段',
                 'formal_cycle':'正式圈号','excluded':'是否排除','exclude_reason':'排除原因',
                 'stage':'阶段','rate':'倍率 C','start_cycle':'起始圈','mean_capacity':'平均容量',
-                'statistic':'选定统计容量','recovery_percent':'恢复率 %','note':'备注'}
+                'statistic':'选定统计容量','initial_statistic':'初始统计容量','recovery_statistic':'恢复统计容量','recovery_percent':'恢复率 %','note':'备注'}
         labels.update({'series':'曲线','x':'横坐标','y':'绘图值','std_capacity':'样本标准差','count':'有效电池/数据数',
             'total_count':'原始记录数','missing_count':'缺失数','cells':'参与电池','dataset_ids':'来源标识',
             'plot_mode':'绘图模式','alignment':'对齐方式','reference':'归一化参考','capacity_type':'容量类型'})
@@ -205,13 +420,70 @@ class BatteryWindow(W.QMainWindow):
         leaf=W.QTreeWidgetItem(cell,[data.raw.source.path.name]);leaf.setData(0,C.Qt.ItemDataRole.UserRole,data.identifier)
         leaf.setCheckState(0,C.Qt.CheckState.Checked);leaf.setToolTip(0,str(data.raw.source.path));self.tree.expandAll()
 
+    def prepare_sheet(self, dialog):
+        data, options = dialog.parameters()
+        frame = run_import_task(self, self.queue, "正在计算循环统计", data.cycles, **options)
+        return data, frame, options
+
     def load(self,paths):
         if self.job:return
         for path in paths:
             try:
-                for name,raw in read_battery_tables(path).items():
-                    dialog=BatteryImportDialog(raw,f'{Path(path).stem} · {name}',self)
-                    if dialog.exec():self.add(*dialog.dataset())
+                start_line=1
+                try:
+                    tables = run_import_task(self,self.queue,f"正在读取 {Path(path).name}",read_battery_tables,path,for_plot=True)
+                except ValueError as error:
+                    if Path(path).suffix.lower() not in (".csv",".txt"):raise
+                    start_line,ok=W.QInputDialog.getInt(self,"选择数据表头",f"{error}\n请输入表头所在原始行",1,1,2147483647)
+                    if not ok:continue
+                    tables=run_import_task(self,self.queue,"重新读取表头",read_battery_tables,path,start_line=start_line)
+                summaries={n:r for n,r in tables.items() if r.metadata.get('layer')=='cycles' and
+                           any(infer(r.frame.columns).get(k) for k in ('charge','discharge'))}
+                if summaries:
+                    self.log.appendPlainText('采用循环统计层：'+'、'.join(summaries))
+                    tables=summaries
+                elif all(r.metadata.get('layer') in ('steps','records') and not infer(r.frame.columns).get('cycle') for r in tables.values()):
+                    counts='；'.join(f'{n} {len(r.frame)} 行' for n,r in tables.items())
+                    raise ValueError(f'{counts}。缺少原始循环号。请在 BTSDA 勾选循环统计层或在记录层导出循环号。')
+                prepared = []
+                remembered=[]
+                for name, raw in tables.items():
+                    dialog = BatteryImportDialog(raw, f'{Path(path).stem} · {name}', self)
+                    try:
+                        schema=self.workflows.mapping_key(raw)
+                        settings=self.workflows.optional(schema) or getattr(self,'workflow_mapping',None)
+                        if settings:
+                            try:
+                                dialog.apply_settings(settings,'工作流列映射')
+                                records=bool(dialog.mode.currentIndex())
+                                # Matching headers establish the mapping, not the capacity-counter protocol.
+                                same_source=settings.get('confirmed_source')==raw.source.sha256
+                                protocol=raw.metadata.get('aggregation')
+                                equivalent=((protocol=='cycle_max' or (protocol and settings.get('aggregation')==protocol))
+                                            and settings.get('cycle_rule','instrument')=='instrument')
+                                dialog.auto_ready=not records or same_source or equivalent
+                                if not dialog.auto_ready:
+                                    dialog.aggregation.setCurrentIndex(0)
+                                    dialog.mapping_note.setText('列映射已恢复。请确认此文件的工步容量计数方式。')
+                            except (ValueError,KeyError,TypeError):
+                                dialog.mapping_note.setText('已存映射与当前表头不匹配，请检查自动识别结果。')
+                        if (dialog.auto_ready and not raw.warnings) or dialog.exec():
+                            prepared.append(self.prepare_sheet(dialog))
+                            remembered.append((schema,dict(dialog.preset_settings(),confirmed_source=raw.source.sha256)))
+                    finally:
+                        dialog.deleteLater()
+                for sheet in prepared:
+                    self.add(*sheet)
+                if prepared:
+                    for schema,settings in remembered:self.workflows.put(schema,settings)
+                    self.workflow_mapping=remembered[-1][1]
+                    self.mass.clear()
+                    if all('discharge' not in f and 'charge' in f for f in self.frames.values()):
+                        self.capacity.setCurrentIndex(self.capacity.findData('charge'))
+                    self.calculate()
+            except CancelledError:
+                self.statusBar().showMessage("已取消导入，当前文件未加入项目")
+                break
             except Exception as error:self.log.appendPlainText(str(error));W.QMessageBox.warning(self,'电池数据导入',str(error))
 
     def import_files(self):
@@ -222,16 +494,18 @@ class BatteryWindow(W.QMainWindow):
         ids=self.ids()
         if len(ids)!=1:self.statusBar().showMessage('请仅勾选一个来源修改映射');return
         key=ids[0];dialog=BatteryImportDialog(self.datasets[key].raw,self.datasets[key].sample,self)
-        old=self.datasets[key];dialog.cell.setText(old.cell)
+        old=self.datasets[key];dialog.cell.setText(old.cell);dialog.file_mass.setText(str(old.mass_mg or ''))
+        dialog.nominal.setText(str(old.nominal_mAh or ''))
         for name,box in dialog.fields.items():box.setCurrentIndex(max(0,box.findData(getattr(old.mapping,name))))
         dialog.unit.setCurrentText(old.mapping.capacity_unit);dialog.current_unit.setCurrentText(old.mapping.current_unit)
         previous=self.import_options[key]
         dialog.mode.setCurrentIndex(1 if previous['mode']=='records' else 0)
+        dialog.rule.setCurrentIndex(dialog.rule.findData(previous.get('cycle_rule','instrument')))
         dialog.aggregation.setCurrentIndex(max(0,dialog.aggregation.findData(previous.get('aggregation'))))
         dialog.ce.setCurrentIndex(max(0,dialog.ce.findData(previous.get('ce_ratio'))))
         if dialog.exec():
             try:
-                data,frame,options=dialog.dataset();data.identifier=key
+                data,frame,options=self.prepare_sheet(dialog);data.identifier=key
                 if '_group' in previous:
                     sample,cell=previous['_group'];frame=frame.loc[(frame['sample']==sample)&(frame.cell==cell)].copy()
                     if frame.empty:raise ValueError('新映射不再包含此电池，请重新导入并确认分组。')
@@ -246,23 +520,32 @@ class BatteryWindow(W.QMainWindow):
                         leaf.parent().setText(0,data.cell);leaf.parent().parent().setText(0,data.sample)
                     it+=1
                 self.invalidate()
+            except CancelledError:
+                self.statusBar().showMessage("已取消重新计算，保留原映射")
             except ValueError as error:self.log.appendPlainText(str(error))
+        dialog.deleteLater()
 
     def calculate(self):
         try:
-            self.invalidate();ids=self.ids()
+            self.invalidate();self.refresh_timer.stop();ids=self.ids();notices=[]
             if not ids:raise ValueError('请勾选数据来源。')
             plot_mode=self.plot_mode.currentData()
-            if plot_mode!='capacity' and (self.dual_axis.isChecked() or self.inset.isChecked()):
+            if plot_mode not in ('capacity','rate_labels') and (self.dual_axis.isChecked() or self.inset.isChecked()):
                 raise ValueError('统计/保持率图请关闭双轴及活化 Inset。')
             exclusions={int(n):self.reason.text().strip() for n in self.exclude.text().split(',') if n.strip()}
             views=[];results=[];stage_frames=[];units=set()
             for key in ids:
                 activation=int(self.activation.text()) if self.activation.text().strip() else None
                 view=cycling_view(self.frames[key],activation_end=activation,exclude=exclusions)
-                if self.specific_capacity.isChecked():
-                    mass=float(self.mass.text()) if self.mass.text().strip() else 0
-                    if not isfinite(mass) or mass<=0:raise ValueError('比容量换算必须明确输入正且有限的活性质量 mg。')
+                mass=self.datasets[key].mass_mg
+                if self.mass.text().strip():
+                    if len(ids)>1:raise ValueError('多电池比较请在各来源的「编辑映射」中分别确认质量。')
+                    mass=float(self.mass.text())
+                capacity=self.capacity.currentData()
+                if capacity not in view or not view[capacity].notna().any():
+                    raise ValueError(f'{self.datasets[key].sample}：{len(view)} 圈中没有有效的所选容量。请切换充/放电容量或编辑映射。')
+                if self.specific_capacity.isChecked() or (self.datasets[key].mass_mg and '/g' not in view.capacity_unit.iloc[0]):
+                    if not mass or not isfinite(mass) or mass<=0:raise ValueError('比容量换算必须明确输入正且有限的活性质量 mg。')
                     if str(view.capacity_unit.iloc[0]).endswith('/g'):raise ValueError('输入已经是比容量，不能再次除以质量。')
                     for column in ('charge','discharge'):
                         if column in view:view[column]=view[column]/(mass/1000)
@@ -270,18 +553,28 @@ class BatteryWindow(W.QMainWindow):
                 units.update(view.capacity_unit.unique())
                 if len(units)>1:raise ValueError('容量与比容量单位不同，请先明确换算后比较。')
                 if self.mode.currentIndex()==0:
-                    result=pd.concat([cycling_statistics(part,int(self.reference.text()),
+                    try:result=pd.concat([cycling_statistics(part,int(self.reference.text()),
                         int(self.end.text()) if self.end.text().strip() else int(part.cycle.max()),
                         capacity=self.capacity.currentData(),exclude=exclusions,activation_end=activation)
                         for _,part in view.groupby(['sample','cell'],sort=False)],ignore_index=True)
+                    except ValueError as error:
+                        if plot_mode!='capacity':raise
+                        notices.append('保持率未计算：'+str(error));result=pd.DataFrame()
                 else:
                     view=view.loc[~view.excluded].copy()
-                    if 'rate' not in view and not self.manual_stages.isChecked():
-                        if 'current' not in view:raise ValueError('缺少倍率和可换算电流。')
-                        view['rate']=current_to_rate(view.current,str(view.current_unit.iloc[0]),
-                            mass_mg=float(self.mass.text()) if self.mass.text().strip() else None,
+                    nominal=self.datasets[key].nominal_mAh
+                    from_nominal=nominal and 'current' in view and view.current_unit.iloc[0]=='mA' and not self.baseline.text().strip()
+                    unknown=not from_nominal and not self.manual_stages.isChecked() and 'rate' not in view and (
+                        'current' not in view or not self.baseline.text().strip() or
+                        (not mass and '/g' not in str(view.current_unit.iloc[0])))
+                    if unknown and plot_mode!='capacity':raise ValueError('倍率未确认，请补充倍率基准与所需质量，或选择容量–原始圈号。')
+                    if 'rate' not in view and not unknown and not self.manual_stages.isChecked():
+                        view['rate']=view.current.abs()/nominal if from_nominal else current_to_rate(view.current,str(view.current_unit.iloc[0]),
+                            mass_mg=mass,
                             one_c_mA_g=float(self.baseline.text()) if self.baseline.text().strip() else None)
-                    if self.manual_stages.isChecked():
+                    if unknown:
+                        stages=pd.DataFrame();notices.append('倍率待确认，已显示原始圈号与容量。')
+                    elif self.manual_stages.isChecked():
                         rows=[]
                         for r in range(self.stage_table.rowCount()):
                             values=[self.stage_table.item(r,c).text() if self.stage_table.item(r,c) else '' for c in range(8)]
@@ -292,19 +585,20 @@ class BatteryWindow(W.QMainWindow):
                         if not rows:raise ValueError('该来源尚未填写人工倍率阶段。')
                         stages=pd.DataFrame(rows).drop(columns='dataset_id')
                     else:stages=rate_stages(view,relative_tolerance=float(self.rate_tolerance.text()),absolute_tolerance=float(self.rate_absolute.text()))
-                    stage_frames.append(stages.assign(dataset_id=key))
-                    result=rate_statistics(view,stages,capacity=self.capacity.currentData(),last_n=int(self.last_n.text()) if self.last_n.text().strip() else None)
-                    if self.recovery.text().strip():
-                        recovered=recovery_percent(result,int(self.initial.text()),int(self.recovery.text()))
+                    if not stages.empty:stage_frames.append(stages.assign(dataset_id=key))
+                    result=pd.DataFrame() if unknown else rate_statistics(view,stages,capacity=self.capacity.currentData(),last_n=int(self.last_n.text()) if self.last_n.text().strip() else None)
+                    if not unknown and self.recovery.text().strip():
+                        recovered=recovery_percent(result,int(self.initial.text()),int(self.recovery.text()),
+                            relative_tolerance=float(self.rate_tolerance.text()),absolute_tolerance=float(self.rate_absolute.text()))
                         result=result.merge(recovered,on=['sample','cell'],how='left')
                 result['dataset_id']=key;result['capacity_unit']=str(view.capacity_unit.iloc[0]);results.append(result);views.append(view)
                 self.datasets[key].history.append(dict(operation='battery-analysis',kind='Rate' if self.mode.currentIndex() else 'Cycling',
                     capacity=self.capacity.currentData(),plot_mode=plot_mode,activation_end=activation,reference=self.reference.text(),end=self.end.text(),
-                    excluded=exclusions,mass_mg=self.mass.text(),specific_capacity=self.specific_capacity.isChecked(),one_c_mA_g=self.baseline.text(),last_n=self.last_n.text(),
+                    excluded=exclusions,mass_mg=mass,nominal_mAh=self.datasets[key].nominal_mAh,specific_capacity=view.capacity_unit.iloc[0]=='mAh/g',one_c_mA_g=self.baseline.text(),last_n=self.last_n.text(),
                     manual_stages=self.manual_stages.isChecked(),initial_stage=self.initial.text(),recovery_stage=self.recovery.text(),
                     rate_relative_tolerance=self.rate_tolerance.text(),rate_absolute_tolerance=self.rate_absolute.text(),
                     stages=stages.to_dict('records') if self.mode.currentIndex() else []))
-                for (sample,cell),part in (view.loc[~view.excluded].groupby(['sample','cell'],sort=False) if plot_mode=='capacity' else []):
+                for (sample,cell),part in (view.loc[~view.excluded].groupby(['sample','cell'],sort=False) if plot_mode in ('capacity','rate_labels') else []):
                     color=['#197d89','#8563a1','#729553','#d1a340'][(len(views)-1)%4]
                     main=part.loc[part.phase!='activation'] if self.inset.isChecked() else part
                     self.plot.plot(main.cycle.to_numpy(),main[self.capacity.currentData()].to_numpy(),pen=pg.mkPen(color,width=1.5),symbol='o',symbolSize=3,name=f'{sample} · {cell}')
@@ -322,9 +616,22 @@ class BatteryWindow(W.QMainWindow):
             self.results=pd.concat(results,ignore_index=True);self.views=views;self.calculated_ids=ids
             self.plot_plan=battery_plot_plan(views,self.results,mode=plot_mode,capacity=self.capacity.currentData(),
                 reference=int(self.reference.text()),initial_stage=int(self.initial.text()),inset=self.inset.isChecked())
-            if plot_mode!='capacity':
-                for i,(name,part) in enumerate(self.plot_plan.table.groupby('series',sort=False)):
+            for label in self.plot_plan.labels:
+                item=pg.TextItem(label['text'],anchor=(.5,.5),color='#31575c')
+                item.setPos(label['x'],label['y'])
+                self.plot.addItem(item)
+            if plot_mode not in ('capacity','rate_labels'):
+                groups=self.plot_plan.table.groupby(['sample','cell'],sort=False)
+                for i,(_,part) in enumerate(groups):
+                    name=part.series.iloc[0]
                     color=['#197d89','#8563a1','#729553','#d1a340'][i%4]
+                    if plot_mode=='stage_bar':
+                        width=.8/groups.ngroups
+                        centers=part.x.to_numpy()+(i-(groups.ngroups-1)/2)*width
+                        bars=pg.BarGraphItem(x=centers,height=part.y.to_numpy(),width=width*.95,
+                                             brush=color,pen=color,name=name)
+                        self.plot.addItem(bars)
+                        continue
                     self.plot.plot(part.x.to_numpy(),part.y.to_numpy(),pen=pg.mkPen(color,width=1.5),symbol='o',symbolSize=4,name=name)
             self.plot.setLabel('bottom',self.plot_plan.x_label);self.plot.setLabel('left',self.plot_plan.y_label)
             self.plot.showAxis('right',self.dual_axis.isChecked())
@@ -334,9 +641,11 @@ class BatteryWindow(W.QMainWindow):
                 with C.QSignalBlocker(self.stage_table):self.fill(self.stage_table,frame)
             self.stage_table.setEditTriggers(W.QAbstractItemView.EditTrigger.DoubleClicked|W.QAbstractItemView.EditTrigger.EditKeyPressed)
             self.fill(self.result_table,self.results);self.fill(self.data_table,pd.concat(views).head(2000))
-            self.statusBar().showMessage('计算完成 · 数据表预览前 2000 行，计算及导出使用完整数据')
+            self.plot.enableAutoRange();self.plot.autoRange()
+            self.workflows.put(f'@last:{self.mode.currentIndex()}',self.settings_snapshot())
+            self.statusBar().showMessage(f'已绘制 {len(self.plot_plan.table)} 个位置 · '+('；'.join(dict.fromkeys(notices)) or '计算完成'))
         except (ValueError,KeyError) as error:
-            self.invalidate();self.log.appendPlainText(str(error));self.statusBar().showMessage(str(error))
+            self.invalidate();self.refresh_timer.stop();self.log.appendPlainText(str(error));self.statusBar().showMessage(str(error))
 
     def add_stage(self):
         ids=self.ids()
@@ -417,3 +726,4 @@ class BatteryWindow(W.QMainWindow):
         self.ce_view.setGeometry(self.plot.plotItem.vb.sceneBoundingRect())
         self.ce_view.linkedViewChanged(self.plot.plotItem.vb,self.ce_view.XAxis)
         if hasattr(self,'inset_plot'):self.inset_plot.setGeometry(int(self.plot.width()*.6),int(self.plot.height()*.08),int(self.plot.width()*.35),int(self.plot.height()*.35))
+
