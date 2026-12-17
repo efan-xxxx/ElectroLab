@@ -120,7 +120,10 @@ def test_origin_capacity_only_two_files(tmp_path,monkeypatch):
     source=tmp_path/"容量.csv"
     source.write_text("Cycle,Discharge_Capacity(mAh)\n1,8\n2,7\n",encoding="utf8")
     w.load([source])
-    out=export_battery(list(w.datasets.values()),w.views,w.results,tmp_path/"export",kind="Rate")
+    from electrolab.battery_presets import read_figure_settings
+    snapshot=w.settings_snapshot()
+    out=export_battery(list(w.datasets.values()),w.views,w.results,tmp_path/"export",kind="Rate",workflow=snapshot)
+    assert read_figure_settings(out/"Raw_Data.xlsx")==snapshot
     assert {p.name for p in out.iterdir()}=={"Rate_Analysis.opju","Raw_Data.xlsx"}
     assert pd.read_excel(out/"Raw_Data.xlsx",sheet_name="Plot_Data").y.tolist()==[8,7]
     with _OriginSession()._connection() as (op,_):
@@ -169,3 +172,23 @@ def test_matched_btsda_cycle_report(source,report,rule,ratio,count):
     for key,label in (("charge","充电容量(Ah)"),("discharge","放电容量(Ah)")):
         np.testing.assert_allclose(result[key],reference[label]*1000,rtol=0,atol=.000051)
     np.testing.assert_allclose(result.efficiency,reference["充放电效率(%)"],rtol=0,atol=.0051)
+
+
+def test_repeat_figure_new_batch_is_independent(tmp_path,monkeypatch):
+    import json
+    from electrolab.battery_ui import BatteryWindow
+    app,w=workspace(tmp_path,monkeypatch)
+    previous=tmp_path/"Raw_Data.xlsx"
+    record=dict(plot=dict(capacity="discharge",plot_mode="capacity",template="line",reference=1),
+                history=[dict(operation="battery-analysis",kind="Rate",mass_mg=200)])
+    pd.DataFrame({"record":[json.dumps(record)]}).to_excel(previous,sheet_name="Metadata",index=False)
+    new=tmp_path/"新样品.csv"
+    new.write_text("Cycle,Discharge_Capacity(mAh)\n1,6\n2,5\n",encoding="utf-8")
+    monkeypatch.setattr(W.QFileDialog,"getOpenFileName",lambda *args:(str(previous),""))
+    monkeypatch.setattr(W.QFileDialog,"getOpenFileNames",lambda *args:([str(new)],""))
+    w.repeat_figure()
+    child=w.findChild(BatteryWindow)
+    assert child is not None and not w.datasets
+    assert child.plot_plan.table.y.tolist()==[6,5]
+    assert child.mass.text()=="" and child.mode.currentIndex()==1
+    child.close();w.close()

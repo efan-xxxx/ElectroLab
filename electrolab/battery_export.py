@@ -14,7 +14,7 @@ from .cv_export import origin_task
 @origin_task
 def export_battery(datasets,frames,results,destination,*,kind='Cycling',template='line',library=None,
                    capacity='discharge',control=None,dual_axis=False,inset=False,rescale=None,
-                   plot_mode='capacity',reference=1,initial_stage=1):
+                   plot_mode='capacity',reference=1,initial_stage=1,workflow=None):
     if kind not in ('Cycling','Rate'):raise ValueError('电池任务类型无效。')
     destination=Path(destination).resolve()
     if destination.exists():raise FileExistsError(destination)
@@ -96,6 +96,8 @@ def export_battery(datasets,frames,results,destination,*,kind='Cycling',template
         (stage/f'{kind}_Analysis.opju').write_bytes((complete/'xrd.opju').read_bytes())
         if control:control.checkpoint('正在保存原始电池数据 Excel')
         with pd.ExcelWriter(stage/'Raw_Data.xlsx',engine='openpyxl') as writer:
+            if workflow is not None:
+                pd.DataFrame({'settings':[json.dumps(workflow,ensure_ascii=False)]}).to_excel(writer,sheet_name='Workflow',index=False)
             for i,raw in enumerate(raw_sources.values(),1):raw.frame.to_excel(writer,sheet_name=f'Raw_{i}',index=False)
             plan.table.to_excel(writer,sheet_name='Plot_Data',index=False)
             for i,frame in enumerate(frames,1):frame.to_excel(writer,sheet_name=f'Cycles_{i}',index=False)

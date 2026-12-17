@@ -12,7 +12,7 @@ from PySide6 import QtCore as C,QtWidgets as W
 from .battery_data import BatteryMapping,BatteryData,read_battery_tables
 from .battery_analysis import cycling_view,cycling_statistics,current_to_rate,rate_stages,rate_statistics,recovery_percent
 from .battery_export import export_battery
-from .battery_presets import BatteryPresets,BatteryWorkflows
+from .battery_presets import BatteryPresets,BatteryWorkflows,read_figure_settings
 from .neware_adapter import infer,unit
 from sqlite3 import Error as DatabaseError
 from .battery_plot import battery_plot_plan
@@ -201,6 +201,7 @@ class BatteryWindow(W.QMainWindow):
         for name,action in [('导入电池数据',self.import_files),('编辑映射',self.edit_mapping),('计算 / 刷新',self.calculate),('导出',self.export)]:top.addAction(name,action)
         top.addAction('移除选中数据',self.remove_selected)
         top.addAction('重置分析参数',self.reset_parameters)
+        top.addAction('用新数据复作',self.repeat_figure)
         split=W.QSplitter();self.setCentralWidget(split)
         self.tree=W.QTreeWidget();self.tree.setHeaderLabels(['样品 → 电池 → 数据来源'])
         self.tree.itemChanged.connect(self.invalidate);split.addWidget(self.tree)
@@ -320,6 +321,26 @@ class BatteryWindow(W.QMainWindow):
         if settings:
             try:self.apply_workflow(settings)
             except ValueError as error:self.statusBar().showMessage(str(error))
+
+    def repeat_figure(self):
+        path,_=W.QFileDialog.getOpenFileName(self,'选择历史导出的 Raw_Data.xlsx','','Excel (*.xlsx)')
+        if not path:return
+        child=None
+        try:
+            settings=read_figure_settings(path)
+            if settings['task'] not in (0,1):raise ValueError('未知电池任务。')
+            child=BatteryWindow(self)
+            child.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose)
+            child.mode.setCurrentIndex(settings['task'])
+            child.reset_parameters()
+            child.apply_workflow(settings)
+            paths,_=W.QFileDialog.getOpenFileNames(self,'选择新一批电池数据','','Battery (*.nda *.ndax *.xlsx *.xls *.csv *.txt)')
+            if not paths:
+                child.close();return
+            child.show();child.load(paths)
+        except Exception as error:
+            if child:child.close()
+            W.QMessageBox.warning(self,'无法复作历史图形',str(error))
 
     def workflow_action(self,action):
         store=self.workflows;name=self.workflow.currentData();task=self.mode.currentIndex()
@@ -701,7 +722,8 @@ class BatteryWindow(W.QMainWindow):
             self.results.copy(),Path(parent)/('Battery-'+uuid4().hex[:8]),kind='Rate' if self.mode.currentIndex() else 'Cycling',
             template=self.templates.currentData(),library=self.library,capacity=self.capacity.currentData(),control=control,
             dual_axis=self.dual_axis.isChecked(),inset=self.inset.isChecked(),rescale=self.rescale.isChecked(),
-            plot_mode=self.plot_mode.currentData(),reference=int(self.reference.text()),initial_stage=int(self.initial.text()))
+            plot_mode=self.plot_mode.currentData(),reference=int(self.reference.text()),initial_stage=int(self.initial.text()),
+            workflow=self.settings_snapshot())
         self.job.add_done_callback(self.finished.emit)
 
     def finish(self,future):

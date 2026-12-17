@@ -1,8 +1,37 @@
 """User-scoped battery column mappings, independent of Origin graph templates."""
 import json
 import sqlite3
+from pathlib import Path
 from contextlib import closing
 from .userdata import data_dir
+
+
+def read_figure_settings(path):
+    """Read only the settings sheets; never load old measurements for a new batch."""
+    from openpyxl import load_workbook
+    path=Path(path)
+    book=load_workbook(path,read_only=True,data_only=True)
+    try:
+        if 'Workflow' in book.sheetnames:
+            return json.loads(book['Workflow']['A2'].value)
+        if 'Metadata' not in book.sheetnames:
+            raise ValueError('请选择电池工作站导出的 Raw_Data.xlsx。')
+        record=json.loads(book['Metadata']['A2'].value)
+        plot=record['plot']
+        analysis=next((step for step in reversed(record['history']) if step.get('operation')=='battery-analysis'),{})
+        kind=analysis.get('kind')
+        if kind not in ('Rate','Cycling'):
+            raise ValueError('旧结果缺少任务类型，无法恢复绘图设置。')
+        options={k:plot[k] for k in ('capacity','plot_mode','dual_axis','inset','reference','initial_stage') if k in plot}
+        options['initial']=options.pop('initial_stage',1)
+        options['templates']=plot['template']
+        options['rescale']=plot.get('rescale') if plot.get('rescale') is not None else plot['template']=='line'
+        for source,target in [('activation_end','activation'),('end','end'),('last_n','last_n'),('recovery_stage','recovery'),
+                              ('rate_relative_tolerance','rate_tolerance'),('rate_absolute_tolerance','rate_absolute')]:
+            if analysis.get(source) is not None:options[target]=analysis[source]
+        return dict(schema=1,task=int(kind=='Rate'),options=options)
+    finally:
+        book.close()
 
 
 class BatteryPresets:
