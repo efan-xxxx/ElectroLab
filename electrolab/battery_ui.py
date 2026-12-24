@@ -204,7 +204,8 @@ class BatteryWindow(W.QMainWindow):
         top.addAction('用新数据复作',self.repeat_figure)
         split=W.QSplitter();self.setCentralWidget(split)
         self.tree=W.QTreeWidget();self.tree.setHeaderLabels(['样品 → 电池 → 数据来源'])
-        self.tree.itemChanged.connect(self.invalidate);split.addWidget(self.tree)
+        self.tree.itemDoubleClicked.connect(self.edit_source)
+        self.tree.itemChanged.connect(self.selection_changed);split.addWidget(self.tree)
         middle=W.QSplitter(C.Qt.Orientation.Vertical)
         self.plot=pg.PlotWidget(background='w');self.plot.addLegend();self.plot.setLabel('bottom','Cycle number')
         self.ce_view=pg.ViewBox();self.plot.scene().addItem(self.ce_view)
@@ -390,7 +391,17 @@ class BatteryWindow(W.QMainWindow):
         for field in (self.baseline,self.last_n,self.rate_tolerance,self.rate_absolute,self.manual_stages,self.stage_add_button,self.initial,self.recovery):self.form.setRowVisible(field,rate)
         self.bottom.setTabVisible(self.bottom.indexOf(self.stage_table),rate)
 
+    def selection_changed(self,*_):
+        # A one-off mass belongs only to the selection that received it.
+        self.mass.clear()
+        self.invalidate()
+
     def invalidate(self,*_):
+        self.calculated_ids=[]
+        self.data_table.setRowCount(0)
+        if hasattr(self,'manual_stages') and not self.manual_stages.isChecked():
+            with C.QSignalBlocker(self.stage_table):
+                self.stage_table.setRowCount(0)
         self.results=None;self.views=[];self.plot_plan=None;self.result_table.setRowCount(0);self.plot_table.setRowCount(0);self.plot.clear();self.ce_view.clear();self.inset_plot.clear();self.inset_plot.hide()
         self.statusBar().showMessage('数据或参数已改变，待重新计算')
         if hasattr(self,'refresh_timer'):self.refresh_timer.start(350)
@@ -513,9 +524,20 @@ class BatteryWindow(W.QMainWindow):
 
     def edit_mapping(self):
         ids=self.ids()
-        if len(ids)!=1:self.statusBar().showMessage('请仅勾选一个来源修改映射');return
-        key=ids[0];dialog=BatteryImportDialog(self.datasets[key].raw,self.datasets[key].sample,self)
+        if len(ids)!=1:
+            self.statusBar().showMessage('双击左侧文件名，即可单独修改该电池的参数。')
+            return
+        self.edit_dataset(ids[0])
+
+    def edit_source(self,item,column):
+        key=item.data(0,C.Qt.ItemDataRole.UserRole)
+        if key in self.datasets and not self.job:
+            self.edit_dataset(key)
+
+    def edit_dataset(self,key):
+        dialog=BatteryImportDialog(self.datasets[key].raw,self.datasets[key].sample,self)
         old=self.datasets[key];dialog.cell.setText(old.cell);dialog.file_mass.setText(str(old.mass_mg or ''))
+        dialog.sample.setText(old.sample)
         dialog.nominal.setText(str(old.nominal_mAh or ''))
         for name,box in dialog.fields.items():box.setCurrentIndex(max(0,box.findData(getattr(old.mapping,name))))
         dialog.unit.setCurrentText(old.mapping.capacity_unit);dialog.current_unit.setCurrentText(old.mapping.current_unit)
@@ -540,11 +562,66 @@ class BatteryWindow(W.QMainWindow):
                     if leaf.data(0,C.Qt.ItemDataRole.UserRole)==key:
                         leaf.parent().setText(0,data.cell);leaf.parent().parent().setText(0,data.sample)
                     it+=1
-                self.invalidate()
+                self.calculate()
             except CancelledError:
                 self.statusBar().showMessage("已取消重新计算，保留原映射")
-            except ValueError as error:self.log.appendPlainText(str(error))
+            except ValueError as error:
+                self.log.appendPlainText(str(error))
+                self.statusBar().showMessage(str(error))
         dialog.deleteLater()
+
+    def preview_sources(self,selected,exclusions):
+        capacity=self.capacity.currentData()
+        eligible=[]
+        issues={}
+        for key in selected:
+            frame=self.frames[key]
+            included=frame.loc[~frame.cycle.isin(exclusions)]
+            if capacity not in included or not included[capacity].notna().any():
+                issues[key]='缺少有效的所选容量'
+            elif self.dual_axis.isChecked() and ('efficiency' not in included or not included.efficiency.notna().any()):
+                issues[key]='请确认效率口径'
+            elif (self.mode.currentIndex() and self.plot_mode.currentData()!='capacity'
+                  and not self.last_n.text().strip() and not self.manual_stages.isChecked()
+                  and included[capacity].isna().any()):
+                issues[key]='阶段容量缺失，请核对统计区间'
+            elif self.mode.currentIndex() and self.plot_mode.currentData()!='capacity' and not self.manual_stages.isChecked():
+                if 'rate' in included:
+                    if not included.rate.gt(0).all():issues[key]='请核对倍率'
+                elif 'current' not in included or not included.current.abs().gt(0).all():
+                    issues[key]='请核对放电电流'
+                elif not self.baseline.text().strip() and not (
+                        self.datasets[key].nominal_mAh and included.current_unit.iloc[0]=='mA'):
+                    issues[key]='请确认倍率基准'
+                elif self.baseline.text().strip() and included.current_unit.iloc[0]=='mA' and not (
+                        self.datasets[key].mass_mg or self.mass.text().strip()):
+                    issues[key]='请补充活性质量 mg'
+            if key not in issues:
+                eligible.append(key)
+        specific=self.specific_capacity.isChecked() or any(
+            self.datasets[key].mass_mg or self.frames[key].capacity_unit.iloc[0]=='mAh/g'
+            for key in eligible)
+        if specific:
+            for key in eligible:
+                if self.frames[key].capacity_unit.iloc[0]=='mAh/g':continue
+                if not self.datasets[key].mass_mg and not (len(selected)==1 and self.mass.text().strip()):
+                    issues[key]='请补充活性质量 mg'
+        rules={'instrument':'仪器圈号','charge_first':'先充后放','discharge_first':'先放后充'}
+        with C.QSignalBlocker(self.tree):
+            for index in range(self.tree.topLevelItemCount()):
+                cell=self.tree.topLevelItem(index).child(0)
+                leaf=cell.child(0)
+                key=leaf.data(0,C.Qt.ItemDataRole.UserRole)
+                data=self.datasets[key]
+                rule=rules[self.import_options[key].get('cycle_rule','instrument')]
+                mass=f'{data.mass_mg:g} mg' if data.mass_mg else '质量未提供'
+                if key in selected and len(selected)==1 and self.mass.text().strip():
+                    mass=self.mass.text().strip()+' mg（手动）'
+                cell.setText(0,f'{data.cell} · {len(self.frames[key])} 圈 · {rule}')
+                status=issues.get(key,mass)
+                leaf.setText(0,f'{status} · {data.raw.source.path.name}')
+                leaf.setToolTip(0,f'{data.raw.source.path}\n{mass} · {rule}\n双击修改此电池的参数')
+        return [key for key in eligible if key not in issues],issues
 
     def calculate(self):
         try:
@@ -554,6 +631,12 @@ class BatteryWindow(W.QMainWindow):
             if plot_mode not in ('capacity','rate_labels') and (self.dual_axis.isChecked() or self.inset.isChecked()):
                 raise ValueError('统计/保持率图请关闭双轴及活化 Inset。')
             exclusions={int(n):self.reason.text().strip() for n in self.exclude.text().split(',') if n.strip()}
+            if len(ids)>1 and self.mass.text().strip():
+                raise ValueError('请清空统一质量，双击左侧各文件分别填写质量。')
+            ids,issues=self.preview_sources(ids,exclusions)
+            if issues:
+                notices.append(f'{len(issues)} 组待确认，双击左侧文件修正后可导出')
+                if not ids:raise ValueError(notices[0]+' · '+next(iter(issues.values())))
             views=[];results=[];stage_frames=[];units=set()
             for key in ids:
                 activation=int(self.activation.text()) if self.activation.text().strip() else None
@@ -565,9 +648,8 @@ class BatteryWindow(W.QMainWindow):
                 capacity=self.capacity.currentData()
                 if capacity not in view or not view[capacity].notna().any():
                     raise ValueError(f'{self.datasets[key].sample}：{len(view)} 圈中没有有效的所选容量。请切换充/放电容量或编辑映射。')
-                if self.specific_capacity.isChecked() or (self.datasets[key].mass_mg and '/g' not in view.capacity_unit.iloc[0]):
+                if (self.specific_capacity.isChecked() or self.datasets[key].mass_mg) and '/g' not in view.capacity_unit.iloc[0]:
                     if not mass or not isfinite(mass) or mass<=0:raise ValueError('比容量换算必须明确输入正且有限的活性质量 mg。')
-                    if str(view.capacity_unit.iloc[0]).endswith('/g'):raise ValueError('输入已经是比容量，不能再次除以质量。')
                     for column in ('charge','discharge'):
                         if column in view:view[column]=view[column]/(mass/1000)
                     view['capacity_unit']='mAh/g'
@@ -588,6 +670,14 @@ class BatteryWindow(W.QMainWindow):
                     unknown=not from_nominal and not self.manual_stages.isChecked() and 'rate' not in view and (
                         'current' not in view or not self.baseline.text().strip() or
                         (not mass and '/g' not in str(view.current_unit.iloc[0])))
+                    if plot_mode=='capacity' and not self.manual_stages.isChecked():
+                        if 'rate' in view:
+                            unknown=not view.rate.gt(0).all()
+                        elif 'current' in view and not view.current.abs().gt(0).all():
+                            unknown=True
+                        if view[capacity].isna().any():
+                            unknown=True
+                            notices.append('存在缺失容量，保留曲线缺口，阶段统计待确认')
                     if unknown and plot_mode!='capacity':raise ValueError('倍率未确认，请补充倍率基准与所需质量，或选择容量–原始圈号。')
                     if 'rate' not in view and not unknown and not self.manual_stages.isChecked():
                         view['rate']=view.current.abs()/nominal if from_nominal else current_to_rate(view.current,str(view.current_unit.iloc[0]),
@@ -663,7 +753,7 @@ class BatteryWindow(W.QMainWindow):
             self.stage_table.setEditTriggers(W.QAbstractItemView.EditTrigger.DoubleClicked|W.QAbstractItemView.EditTrigger.EditKeyPressed)
             self.fill(self.result_table,self.results);self.fill(self.data_table,pd.concat(views).head(2000))
             self.plot.enableAutoRange();self.plot.autoRange()
-            self.workflows.put(f'@last:{self.mode.currentIndex()}',self.settings_snapshot())
+            if not issues:self.workflows.put(f'@last:{self.mode.currentIndex()}',self.settings_snapshot())
             self.statusBar().showMessage(f'已绘制 {len(self.plot_plan.table)} 个位置 · '+('；'.join(dict.fromkeys(notices)) or '计算完成'))
         except (ValueError,KeyError) as error:
             self.invalidate();self.refresh_timer.stop();self.log.appendPlainText(str(error));self.statusBar().showMessage(str(error))
@@ -671,6 +761,7 @@ class BatteryWindow(W.QMainWindow):
     def add_stage(self):
         ids=self.ids()
         if len(ids)!=1:self.statusBar().showMessage('请仅勾选一个来源添加阶段');return
+        self.manual_stages.setChecked(True)
         data=self.datasets[ids[0]];row=self.stage_table.rowCount();self.stage_table.insertRow(row)
         for col,value in enumerate([ids[0],data.sample,data.cell,row+1,'','','','人工设置']):
             self.stage_table.setItem(row,col,W.QTableWidgetItem(str(value)))
@@ -710,6 +801,9 @@ class BatteryWindow(W.QMainWindow):
     def export(self):
         if self.job:return
         if self.results is None:self.statusBar().showMessage('请先计算有效结果');return
+        if self.calculated_ids!=self.ids():
+            self.statusBar().showMessage('部分勾选样品待确认，请先修正参数或取消勾选对应文件。')
+            return
         if (self.dual_axis.isChecked() or self.inset.isChecked()) and self.templates.currentData()=='line':
             self.statusBar().showMessage('请先选择包含对应原生图层的 Origin 模板');return
         parent=W.QFileDialog.getExistingDirectory(self,'结果保存父目录')

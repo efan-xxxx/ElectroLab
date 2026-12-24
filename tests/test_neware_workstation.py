@@ -192,3 +192,44 @@ def test_repeat_figure_new_batch_is_independent(tmp_path,monkeypatch):
     assert child.plot_plan.table.y.tolist()==[6,5]
     assert child.mass.text()=="" and child.mode.currentIndex()==1
     child.close();w.close()
+
+
+@pytest.mark.parametrize("reverse",[True,False])
+def test_mixed_units_repair_without_deselecting(tmp_path,monkeypatch,reverse):
+    app,w=workspace(tmp_path,monkeypatch)
+    first=tmp_path/"specific.csv"
+    second=tmp_path/"absolute.csv"
+    first.write_text("Cycle,Discharge_Capacity(mAh/g)\n1,90\n2,80\n")
+    second.write_text("Cycle,Discharge_Capacity(mAh)\n1,0.2\n2,0.1\n")
+    w.load([second,first] if reverse else [first,second])
+    assert len(w.ids())==2 and len(w.calculated_ids)==1
+    assert w.plot_plan.table.y.tolist()==[90,80]
+    w.export()
+    assert "部分勾选" in w.statusBar().currentMessage()
+    leaf=w.tree.topLevelItem(0 if reverse else 1).child(0).child(0)
+    assert "活性质量" in leaf.text(0)
+    def correct(dialog):
+        assert dialog.raw.source.path==second
+        dialog.file_mass.setText("2")
+        return True
+    monkeypatch.setattr(BatteryImportDialog,"exec",correct)
+    w.tree.itemDoubleClicked.emit(leaf,0)
+    assert len(w.ids())==len(w.calculated_ids)==2
+    assert sorted(w.plot_plan.table.y.tolist())==[50,80,90,100]
+    assert len(w.plot.listDataItems())==2
+    w.close()
+
+def test_rate_preview_keeps_valid_sample_and_incomplete_cycle(tmp_path,monkeypatch):
+    app,w=workspace(tmp_path,monkeypatch)
+    complete=tmp_path/"complete.csv"
+    incomplete=tmp_path/"partial.csv"
+    complete.write_text("Cycle,Discharge_Capacity(mAh),C-rate\n1,8,1\n2,7,1\n")
+    incomplete.write_text("Cycle,Discharge_Capacity(mAh),C-rate\n1,6,1\n2,,\n")
+    w.load([complete,incomplete])
+    assert len(w.plot.listDataItems())==2
+    assert w.plot_plan.table.y.isna().sum()==1
+    w.plot_mode.setCurrentIndex(w.plot_mode.findData("stage_mean"))
+    w.calculate()
+    assert w.plot_plan.table.y.tolist()==[7.5]
+    assert len(w.calculated_ids)==1
+    w.close()
