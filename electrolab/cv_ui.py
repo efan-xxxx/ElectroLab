@@ -74,6 +74,7 @@ class CVWindow(W.QMainWindow):
         self.rect_action=top.addAction("框选对象")
         self.rect_action.setCheckable(True);self.rect_action.toggled.connect(self.toggle_box)
         top.addAction("应用框选",self.apply_box)
+        top.addAction("CV Mapping",self.open_mapping)
         top.addAction("导出",self.export_selection)
         split=W.QSplitter()
         self.setCentralWidget(split)
@@ -983,6 +984,13 @@ class CVWindow(W.QMainWindow):
             self.plot.plot(result["potential"],result["current"],pen=pg.mkPen("#d17835",width=2.5),name="Selected cycle mean")
             self.record("cycle-average",result)
         except ValueError as error:self.error(error)
+
+    def open_mapping(self):
+        if self.job:return
+        try:
+            from .cv_mapping_ui import CVMappingDialog
+            CVMappingDialog(self.selected_cycles(),self).exec()
+        except (ImportError, ValueError) as error:self.error(error)
 
     def export_selection(self):
         if self.job:return
