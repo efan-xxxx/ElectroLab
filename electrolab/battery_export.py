@@ -11,6 +11,13 @@ from .backends import OriginBackend
 from .cv_export import origin_task
 
 
+def _publish_graph(bundle, root, tables, output):
+    complete=export_project(bundle,root/'complete','full',tables,grouped=True)
+    OriginBackend()._run(dict(operation='project',project=str(complete/'xrd.opju'),mode='plot',
+                              tables=[],manifest={},organize=True))
+    (complete/'xrd.opju').rename(output)
+
+
 @origin_task
 def export_battery(datasets,frames,results,destination,*,kind='Cycling',template='line',library=None,
                    capacity='discharge',control=None,dual_axis=False,inset=False,rescale=None,
@@ -90,10 +97,7 @@ def export_battery(datasets,frames,results,destination,*,kind='Cycling',template
         bundle=render_template(library,key,bindings,root/'graph',plot_book='Battery_Plot_Data',
                                rescale=(template=='line') if rescale is None else rescale,layer_axis_labels=labels,
                                stage_labels=plan.labels,omit_y_errors=True,require_columns=plot_mode=='stage_bar')
-        complete=export_project(bundle,root/'complete','full',tables,grouped=True)
-        OriginBackend()._run(dict(operation='project',project=str(complete/'xrd.opju'),mode='plot',
-                                  tables=[],manifest={},organize=True))
-        (stage/f'{kind}_Analysis.opju').write_bytes((complete/'xrd.opju').read_bytes())
+        _publish_graph(bundle,root,tables,stage/f'{kind}_Analysis.opju')
         if control:control.checkpoint('正在保存原始电池数据 Excel')
         with pd.ExcelWriter(stage/'Raw_Data.xlsx',engine='openpyxl') as writer:
             if workflow is not None:

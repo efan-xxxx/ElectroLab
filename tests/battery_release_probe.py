@@ -138,6 +138,23 @@ def verify_battery(app,root,origin):
             frame=real.frames[data.identifier]
             rows=len(data.raw.frame)
             assert rows==61812 and frame.cycle.tolist()==list(range(1,1001))
+            assert real.plot_mode.currentData()=="capacity" and real.data_table.rowCount()==1000, real.statusBar().currentMessage()
+            real.data_table.cellDoubleClicked.emit(499,2)
+            inspector=real.trace_dialog
+            assert inspector.isVisible() and inspector.trace.instrument_cycles==(500,)
+            assert len(inspector.plot.listDataItems())==2
+            for part in inspector.trace.parts:
+                expected=data.raw.frame.loc[(data.raw.frame.Cycle==500)&(data.raw.frame.Status==part.state)]
+                np.testing.assert_array_equal(part.voltage_v,expected.Voltage)
+                np.testing.assert_array_equal(part.capacity,expected[getattr(data.mapping,part.direction)])
+            inspector.next.click()
+            assert inspector.trace.cycle==501
+            report["cycle_inspector"]={"original_cycle":500,"charge_discharge":True,"next_cycle":501}
+            inspector.numbers.setText("1, 500, 1000")
+            inspector.overlay.click()
+            assert [t.cycle for t in inspector.selection.traces]==[1,500,1000]
+            assert len(inspector.plot.listDataItems())==6 and inspector.publish.isEnabled()
+            report["gcd_overlay"]={"cycles":[1,500,1000],"branches":6}
             assert hashlib.sha256(source.read_bytes()).hexdigest()==before
             assert len(beats)>1
             report["actual_nda"]=dict(records=rows,original_cycles=len(frame),source_unchanged=True,

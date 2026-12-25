@@ -72,6 +72,7 @@ def instantiate(op, request):
         for offset, axis in enumerate(("x", "y")):
             x_name = "Potential" if b["sample"].get("experiment") == "CV" else "2θ"
             if b['sample'].get('experiment') in ('Cycling','Rate'):x_name='Cycle number'
+            if b['sample'].get('experiment')=='GCD':x_name='Capacity'
             if b['mapping']['x_unit']=='stage':x_name='Rate stage number'
             sheet.from_list(col + offset, b[axis], lname=x_name if offset == 0 else b["sample"]["name"],
                             units=b["mapping"][axis + "_unit"], axis=axis.upper())

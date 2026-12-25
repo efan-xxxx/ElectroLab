@@ -30,6 +30,13 @@ class BatteryMapping:
     discharge_states: tuple = ('CC_DChg','CCCV_DChg','CV_DChg')
 
 
+def record_states(values):
+    """Use the same branch definitions for cycle statistics and record previews."""
+    return values.astype(str).replace({
+        '恒流充电':'CC_Chg','恒流放电':'CC_DChg','恒流恒压充电':'CCCV_Chg',
+        '恒压充电':'CV_Chg','恒压放电':'CV_DChg','搁置':'Rest','静置':'Rest'})
+
+
 @dataclass
 class BatteryData:
     raw: RawTable
@@ -40,6 +47,9 @@ class BatteryData:
     history: list = field(default_factory=list)
     mass_mg: float | None = None
     nominal_mAh: float | None = None
+    # Positional indices into raw.frame, never spreadsheet line ranges. Samples
+    # can be interleaved, and a regrouped cycle may span several instrument IDs.
+    record_positions: dict = field(default_factory=dict, repr=False, compare=False)
 
     def cycles(self, *, mode='summary', aggregation=None, ce_ratio=None, cycle_rule='instrument'):
         """Records require an explicit capacity-counter protocol and CE ratio."""
@@ -78,13 +88,12 @@ class BatteryData:
         if m.efficiency_unit not in ('%','fraction'):raise DataError('库仑效率单位无效。')
         if 'efficiency' in out and m.efficiency_unit=='fraction':out['efficiency']*=100
         keys=['sample','cell','cycle']
+        positions={}
         if mode=='summary':
             if out.duplicated(keys).any():raise DataError('同一电池存在重复循环统计行，请确认数据模式。')
         else:
             if not m.status:raise DataError('原始记录须映射充放电状态列。')
-            states=f[m.status].astype(str)
-            states=states.replace({'恒流充电':'CC_Chg','恒流放电':'CC_DChg','恒流恒压充电':'CCCV_Chg',
-                                   '恒压充电':'CV_Chg','恒压放电':'CV_DChg','搁置':'Rest','静置':'Rest'})
+            states=record_states(f[m.status])
             if not set(states)<=set(m.charge_states+m.discharge_states+('Rest',)):
                 raise DataError('存在未确认的工步状态，需先明确协议映射。')
             if cycle_rule!='instrument':
@@ -96,6 +105,7 @@ class BatteryData:
                     out.loc[part.index,'cycle']=1+boundaries.cumsum()
             rows=[]
             for key,group in out.groupby(keys,sort=False):
+                positions[key]=group.source_index.to_numpy(copy=True)
                 row=dict(zip(keys,key));row['source_index']=int(group.source_index.iloc[0]);row['source_row']=int(group.source_row.iloc[0])
                 row['source_end_row']=int(group.source_row.iloc[-1])
                 if cycle_rule!='instrument':row['instrument_cycles']=','.join(map(str,f.loc[group.index,m.cycle].unique()))
@@ -128,6 +138,7 @@ class BatteryData:
         out['capacity_unit']='mAh/g' if '/g' in m.capacity_unit else 'mAh'
         out['current_unit']='mA/g' if '/g' in m.current_unit else 'mA'
         out['dataset_id']=self.identifier
+        self.record_positions=positions
         self.history.append(dict(operation='cycle_statistics',mode=mode,aggregation=aggregation,
                                  ce_ratio=ce_ratio,cycle_rule=cycle_rule,mapping=asdict(m),sha256=self.raw.source.sha256))
         return out.reset_index(drop=True)

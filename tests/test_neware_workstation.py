@@ -37,10 +37,14 @@ def test_mixed_report_auto_plot_without_rate(tmp_path,monkeypatch):
     assert "倍率待确认" in w.statusBar().currentMessage()
     assert w.results.empty and len(w.plot.listDataItems())==1
     assert next(iter(w.datasets.values())).raw.lines==(4,5)
+    w.data_table.cellDoubleClicked.emit(0,0)
+    assert w.trace_dialog is None and "逐点记录" in w.statusBar().currentMessage()
     w.close()
 
 
 def test_real_nda_auto_plot(tmp_path,monkeypatch):
+    from PySide6 import QtCore, QtTest
+    import numpy as np
     path=Path(os.environ.get("ELECTROLAB_BATTERY_TEST_FILE",
         "tests/fixtures/local-private.nda"))
     if not path.is_file():pytest.skip("real NDA unavailable")
@@ -55,6 +59,41 @@ def test_real_nda_auto_plot(tmp_path,monkeypatch):
     assert len(w.plot.listDataItems())==1 and w.plot_plan.y_unit=="mAh/g"
     w.show();app.processEvents()
     w.grab().save(str(Path(__file__).parent/"artifacts"/"neware-real-rate-preview.png"))
+    # Zoom to unambiguously target a single scatter marker with an actual mouse click.
+    w.plot.setXRange(492,508,padding=0)
+    app.processEvents()
+    point=w.plot.listDataItems()[0].scatter.points()[499]
+    pixel=w.plot.mapFromScene(w.plot.listDataItems()[0].scatter.mapToScene(point.pos()))
+    QtTest.QTest.mouseClick(w.plot.viewport(),QtCore.Qt.MouseButton.LeftButton,pos=pixel)
+    app.processEvents()
+    dialog=w.trace_dialog
+    assert dialog.isVisible() and dialog.trace.cycle==500
+    assert dialog.trace.capacity_unit=="mAh"
+    raw=data.raw.frame
+    assert [part.direction for part in dialog.trace.parts]==["discharge","charge"]
+    for part,column in zip(dialog.trace.parts,["Discharge_Capacity(mAh)","Charge_Capacity(mAh)"]):
+        expected=raw.loc[(raw.Cycle==500)&(raw.Status==part.state)]
+        np.testing.assert_array_equal(part.capacity,expected[column])
+        np.testing.assert_array_equal(part.voltage_v,expected.Voltage)
+        assert part.lines==tuple(expected["Index"])
+    dialog.next.click()
+    assert dialog.trace.instrument_cycles==(501,)
+    w.data_table.cellDoubleClicked.emit(999,2)
+    assert dialog.trace.cycle==1000 and not dialog.next.isEnabled()
+    w.invalidate()
+    assert w.trace_dialog is None and not dialog.isVisible()
+    w.activation.setText("5")
+    w.inset.setChecked(True)
+    w.calculate()
+    app.processEvents()
+    inset=w.inset_plot
+    scatter=inset.listDataItems()[0].scatter
+    marker=scatter.points()[2]
+    pixel=inset.mapFromScene(scatter.mapToScene(marker.pos()))
+    QtTest.QTest.mouseClick(inset.viewport(),QtCore.Qt.MouseButton.LeftButton,pos=pixel)
+    app.processEvents()
+    assert w.trace_dialog.trace.instrument_cycles==(3,)
+    assert hashlib.sha256(path.read_bytes()).hexdigest()==data.raw.source.sha256
     w.close()
 
 
@@ -109,6 +148,10 @@ def test_public_ndax_plot_after_protocol_confirmation(tmp_path,monkeypatch):
     data=next(iter(w.datasets.values()))
     assert len(data.raw.frame)==108563 and len(w.plot.listDataItems())==1
     assert w.plot_plan.table.x.tolist()==list(range(1,45))
+    w.show_cycle(data.identifier,44)
+    trace=w.trace_dialog.trace
+    assert trace.instrument_cycles==(44,) and trace.parts[-1].lines[-1]==108563
+    assert data.raw.warnings and set(data.raw.warnings)<=set(trace.notices)
     w.close()
 
 @pytest.mark.origin
@@ -137,7 +180,7 @@ def test_origin_capacity_only_two_files(tmp_path,monkeypatch):
 
 def test_real_rate_two_masses(tmp_path,monkeypatch):
     directory=Path(os.getenv("ELECTROLAB_BATTERY_RATE_DIR","tests/fixtures/local-rates"))
-    paths=[next(directory.glob(pattern),None) for pattern in ("*50%Se-倍率*20241214070832.nda","*60%Se-倍率*20241219145449.nda")]
+    paths=[next(directory.glob(pattern),None) for pattern in ("*rate-A.nda","*rate-B.nda")]
     if not all(paths):pytest.skip("paired real rate files unavailable")
     app,w=workspace(tmp_path,monkeypatch)
     w.load(paths)
@@ -149,6 +192,16 @@ def test_real_rate_two_masses(tmp_path,monkeypatch):
         expected=w.frames[key].discharge.to_numpy()/(mass/1000)
         import numpy as np
         np.testing.assert_allclose(part.y,expected,equal_nan=True)
+        w.show_cycle(key,33)
+        assert w.trace_dialog.data.raw.source.path==data.raw.source.path
+        trace=w.trace_dialog.trace
+        assert trace.instrument_cycles==(33,)
+        raw=data.raw.frame
+        for segment in trace.parts:
+            expected=raw.loc[(raw.Cycle==33)&(raw.Status==segment.state)]
+            np.testing.assert_array_equal(segment.voltage_v,expected.Voltage)
+            np.testing.assert_array_equal(segment.capacity,expected[getattr(data.mapping,segment.direction)])
+        assert sum(len(segment.lines) for segment in trace.parts)==int((raw.Cycle==33).sum())
     w.close()
 
 @pytest.mark.parametrize("source,report,rule,ratio,count",[
@@ -166,13 +219,25 @@ def test_matched_btsda_cycle_report(source,report,rule,ratio,count):
     reference=pd.read_excel(root/report,sheet_name="cycle")
     assert infer(reference.columns)["efficiency"]=="充放电效率(%)"
     mapping=BatteryMapping("Cycle",charge="Charge_Capacity(mAh)",discharge="Discharge_Capacity(mAh)",step="Step",status="Status")
-    result=BatteryData(raw,mapping,"sample","cell").cycles(mode="records",aggregation="step_sum",cycle_rule=rule,ce_ratio=ratio)
+    data=BatteryData(raw,mapping,"sample","cell")
+    result=data.cycles(mode="records",aggregation="step_sum",cycle_rule=rule,ce_ratio=ratio)
+    if rule=="charge_first":
+        from electrolab.battery_trace import cycle_trace
+        traced=[cycle_trace(data,row) for _,row in result.iterrows()]
+        assert sum(t.rest_count+sum(len(p.lines) for p in t.parts) for t in traced)==len(raw.frame)
+        assert [t.cycle for t in traced]==list(range(1,55))
+        assert traced[-1].parts[-1].lines[-1]==len(raw.frame)
+        for trace,(_,row) in zip(traced,result.iterrows()):
+            assert ",".join(map(str,trace.instrument_cycles))==row.instrument_cycles
+            for direction in ("charge","discharge"):
+                parts=[p for p in trace.parts if p.direction==direction]
+                if parts:
+                    assert sum(p.capacity.max() for p in parts)==pytest.approx(row[direction])
     assert len(result)==len(reference)==count
     np.testing.assert_array_equal(result.cycle,reference["循环号"])
     for key,label in (("charge","充电容量(Ah)"),("discharge","放电容量(Ah)")):
         np.testing.assert_allclose(result[key],reference[label]*1000,rtol=0,atol=.000051)
     np.testing.assert_allclose(result.efficiency,reference["充放电效率(%)"],rtol=0,atol=.0051)
-
 
 def test_repeat_figure_new_batch_is_independent(tmp_path,monkeypatch):
     import json
@@ -192,7 +257,6 @@ def test_repeat_figure_new_batch_is_independent(tmp_path,monkeypatch):
     assert child.plot_plan.table.y.tolist()==[6,5]
     assert child.mass.text()=="" and child.mode.currentIndex()==1
     child.close();w.close()
-
 
 @pytest.mark.parametrize("reverse",[True,False])
 def test_mixed_units_repair_without_deselecting(tmp_path,monkeypatch,reverse):

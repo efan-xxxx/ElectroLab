@@ -17,7 +17,8 @@ ElectroLab Studio connects raw-data import, column mapping, analysis, interactiv
 | XRD | TXT/CSV import, SmartLab RAS_RAW recognition, column mapping, multi-curve previews, template binding and Origin export |
 | CV | Multi-sample/multi-rate organization, full cycles, leading/trailing half-cycles, partial segments, manual boundaries and unit correction, undo, overlays and cycle averaging |
 | Kinetics | Peak extraction and manual correction, apparent Tafel fitting, b-value and apparent diffusion-coefficient analysis |
-| Cycling | Battery tables and NDA import, reusable column mappings and aggregation settings, activation stages, reference cycles, retention/decay, coulombic efficiency and sample comparison |
+| Cycling | Battery tables and NDA/NDAX import, reusable column mappings and aggregation settings, activation stages, reference cycles, retention/decay, coulombic efficiency and sample comparison. Click a capacity marker in cycling or rate mode to inspect a cycle's voltage traces when individual records are available. |
+| Charge and discharge | Enter up to 20 cycle numbers for one cell, e.g. `1, 500, 1000`. Compare voltage vs. capacity and export editable XY curves to `GCD_Analysis.opju` with selected records in `Raw_Data.xlsx`. Requires record-level data. |
 | Rate capability | Automatic/manual stages, line and column plots of capacity by stage, stage statistics, recovery, normalization and replicate-cell mean curves |
 | Templates and UI | OTP/OTPU/OPJU library, multi-layer binding, result summaries, collapsible details, layout persistence and reset |
 

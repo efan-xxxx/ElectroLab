@@ -10,6 +10,7 @@ import pandas as pd
 import pyqtgraph as pg
 from PySide6 import QtCore as C,QtWidgets as W
 from .battery_data import BatteryMapping,BatteryData,read_battery_tables
+from .battery_trace_ui import CycleInspector
 from .battery_analysis import cycling_view,cycling_statistics,current_to_rate,rate_stages,rate_statistics,recovery_percent
 from .battery_export import export_battery
 from .battery_presets import BatteryPresets,BatteryWorkflows,read_figure_settings
@@ -195,6 +196,7 @@ class BatteryWindow(W.QMainWindow):
         super().__init__(parent);self.setWindowTitle('ElectroLab Studio · Battery Analysis Center')
         self.resize(1450,950);self.setStyleSheet(LIGHT);self.setAcceptDrops(True)
         self.datasets={};self.frames={};self.import_options={};self.results=None;self.views=[]
+        self.trace_dialog=None
         self.queue=ThreadPoolExecutor(max_workers=1);self.job=None;self.closed=False;self.library=TemplateLibrary()
         self.finished.connect(self.finish)
         top=self.addToolBar('Battery');top.setMovable(False)
@@ -215,6 +217,8 @@ class BatteryWindow(W.QMainWindow):
         self.inset_plot.setTitle('活化阶段 · 本地预览',size='8pt')
         middle.addWidget(self.plot)
         self.bottom=W.QTabWidget();self.result_table=W.QTableWidget();self.data_table=W.QTableWidget()
+        self.data_table.cellDoubleClicked.connect(self.inspect_table_cycle)
+        self.data_table.setToolTip('双击任意行查看该圈充放电记录')
         self.log=W.QPlainTextEdit(readOnly=True)
         self.bottom.addTab(self.result_table,'结果');self.bottom.addTab(self.data_table,'循环统计 / 标记');self.bottom.addTab(self.log,'日志 / 导出记录')
         self.plot_table=W.QTableWidget();self.bottom.addTab(self.plot_table,'绘图数据 / 重复电池统计')
@@ -230,6 +234,9 @@ class BatteryWindow(W.QMainWindow):
         self.mode=W.QComboBox();self.mode.addItems(['长循环','倍率性能']);form.addRow('工作区',self.mode)
         self.capacity=W.QComboBox();self.capacity.addItem('放电容量','discharge');self.capacity.addItem('充电容量','charge');form.addRow('容量类型',self.capacity)
         self.plot_mode=W.QComboBox();form.addRow('绘图内容',self.plot_mode)
+        self._remembered_mean=None
+        self.plot_mode.currentIndexChanged.connect(self.forget_automatic_mean)
+        self.plot_mode.activated.connect(self.forget_automatic_mean)
         self.plot_mode.currentIndexChanged.connect(self.invalidate)
         self.activation=W.QLineEdit();form.addRow('活化终止原始圈（可留空）',self.activation)
         self.reference=W.QLineEdit('1');form.addRow('保持率参考原始圈',self.reference)
@@ -304,6 +311,7 @@ class BatteryWindow(W.QMainWindow):
             if name not in options:continue
             box=getattr(self,name)
             if box.findData(options[name])<0:raise ValueError(f'预设选项 {name} 不存在，请核对绘图任务或重新注册 Origin 模板。')
+        self.forget_automatic_mean()
         for name in self.workflow_choices:
             if name in options:
                 box=getattr(self,name);box.setCurrentIndex(box.findData(options[name]))
@@ -314,13 +322,20 @@ class BatteryWindow(W.QMainWindow):
         self.workflow_mapping=settings.get('mapping')
         self.invalidate()
 
+    def forget_automatic_mean(self,*_):
+        self._remembered_mean=None
+
     def restore_workflow(self,*_):
+        self.forget_automatic_mean()
         self.workflow_mapping=None
         store=self.workflows;task=self.mode.currentIndex()
         default=store.optional(f'@default:{task}')
         settings=(store.optional(default) if default else None) or store.optional(f'@last:{task}')
         if settings:
-            try:self.apply_workflow(settings)
+            try:
+                self.apply_workflow(settings)
+                if not default and self.plot_mode.currentData() in ('replicate','stage_replicate'):
+                    self._remembered_mean=self.plot_mode.currentData()
             except ValueError as error:self.statusBar().showMessage(str(error))
 
     def repeat_figure(self):
@@ -397,6 +412,7 @@ class BatteryWindow(W.QMainWindow):
         self.invalidate()
 
     def invalidate(self,*_):
+        self.close_trace()
         self.calculated_ids=[]
         self.data_table.setRowCount(0)
         if hasattr(self,'manual_stages') and not self.manual_stages.isChecked():
@@ -408,6 +424,45 @@ class BatteryWindow(W.QMainWindow):
 
     def refresh_selection(self):
         if not self.job and not self.closed and self.ids():self.calculate()
+
+    def close_trace(self):
+        if self.trace_dialog is not None:
+            self.trace_dialog.close()
+            self.trace_dialog.deleteLater()
+            self.trace_dialog=None
+
+    def inspect_table_cycle(self,row,column):
+        item=self.data_table.item(row,0)
+        if item is not None:
+            self.show_cycle(*item.data(C.Qt.ItemDataRole.UserRole))
+
+    def show_cycle(self,key,cycle):
+        if key not in self.calculated_ids:return
+        view=self.views[self.calculated_ids.index(key)]
+        if not view.cycle.eq(cycle).any():return
+        data=self.datasets[key]
+        if not data.record_positions or data.raw.metadata.get('layer')=='steps':
+            self.close_trace()
+            self.statusBar().showMessage('当前只有循环或工步统计。请导入 NDA、NDAX 或含圈号、状态、容量和电压的逐点记录表。')
+            return
+        if self.trace_dialog is None or self.trace_dialog.data is not data:
+            self.close_trace()
+            self.trace_dialog=CycleInspector(self,data,view,cycle)
+        else:
+            self.trace_dialog.focus_cycle(cycle)
+        self.trace_dialog.show()
+        self.trace_dialog.raise_()
+
+    def plot_cycles(self,plot,part,key,color,name=None):
+        curve=plot.plot(part.cycle.to_numpy(),part[self.capacity.currentData()].to_numpy(),
+                        pen=pg.mkPen(color,width=1.5),symbol='o',symbolSize=5,
+                        symbolBrush=color,symbolPen=None,name=name,connect='finite')
+        def clicked(item,points,event):
+            if not len(points):return
+            # Dense long-cycle plots can place several markers under one click.
+            point=min(points,key=lambda p:(item.scatter.mapToScene(p.pos())-event.scenePos()).manhattanLength())
+            self.show_cycle(key,int(point.pos().x()))
+        curve.sigPointsClicked.connect(clicked)
 
     @staticmethod
     def fill(table,frame):
@@ -553,6 +608,8 @@ class BatteryWindow(W.QMainWindow):
                     sample,cell=previous['_group'];frame=frame.loc[(frame['sample']==sample)&(frame.cell==cell)].copy()
                     if frame.empty:raise ValueError('新映射不再包含此电池，请重新导入并确认分组。')
                     options['_group']=(sample,cell)
+                if frame.groupby(['sample','cell'],sort=False).ngroups>1:
+                    raise ValueError('映射后包含多颗电池，请重新导入以分别管理。')
                 frame['dataset_id']=key
                 data.history=old.history+data.history
                 self.datasets[key]=data;self.frames[key]=frame;self.import_options[key]=options
@@ -627,6 +684,17 @@ class BatteryWindow(W.QMainWindow):
         try:
             self.invalidate();self.refresh_timer.stop();ids=self.ids();notices=[]
             if not ids:raise ValueError('请勾选数据来源。')
+            # A last-used mean is a convenience, not a request to average a
+            # single cell. Restore it as soon as a replicate pair is available.
+            single_preview=False
+            if self._remembered_mean:
+                pairs={(self.datasets[k].sample,self.datasets[k].cell) for k in ids}
+                single_preview=len(pairs)==len({sample for sample,cell in pairs})
+                with C.QSignalBlocker(self.plot_mode):
+                    mode='capacity' if single_preview else self._remembered_mean
+                    self.plot_mode.setCurrentIndex(self.plot_mode.findData(mode))
+                if single_preview:
+                    notices.append('上次使用重复电池均值，当前无同样品重复电池，先显示各电池容量')
             plot_mode=self.plot_mode.currentData()
             if plot_mode not in ('capacity','rate_labels') and (self.dual_axis.isChecked() or self.inset.isChecked()):
                 raise ValueError('统计/保持率图请关闭双轴及活化 Inset。')
@@ -712,11 +780,11 @@ class BatteryWindow(W.QMainWindow):
                 for (sample,cell),part in (view.loc[~view.excluded].groupby(['sample','cell'],sort=False) if plot_mode in ('capacity','rate_labels') else []):
                     color=['#197d89','#8563a1','#729553','#d1a340'][(len(views)-1)%4]
                     main=part.loc[part.phase!='activation'] if self.inset.isChecked() else part
-                    self.plot.plot(main.cycle.to_numpy(),main[self.capacity.currentData()].to_numpy(),pen=pg.mkPen(color,width=1.5),symbol='o',symbolSize=3,name=f'{sample} · {cell}')
+                    self.plot_cycles(self.plot,main,key,color,f'{sample} · {cell}')
                     if self.inset.isChecked():
                         small=part.loc[part.phase=='activation']
                         if small.empty:raise ValueError('活化阶段为空，无法预览 Inset。')
-                        self.inset_plot.show();self.inset_plot.plot(small.cycle.to_numpy(),small[self.capacity.currentData()].to_numpy(),pen='#197d89',symbol='o',symbolSize=3)
+                        self.inset_plot.show();self.plot_cycles(self.inset_plot,small,key,color)
                     if self.dual_axis.isChecked():
                         if 'efficiency' not in part:raise ValueError('缺少已确认口径的库仑效率。')
                         ce_line=pg.PlotCurveItem(main.cycle.to_numpy(),main.efficiency.to_numpy(),pen=pg.mkPen('#be6250',width=.7))
@@ -751,9 +819,15 @@ class BatteryWindow(W.QMainWindow):
                 frame=pd.concat(stage_frames,ignore_index=True)[['dataset_id','sample','cell','stage','rate','start_cycle','end_cycle','note']]
                 with C.QSignalBlocker(self.stage_table):self.fill(self.stage_table,frame)
             self.stage_table.setEditTriggers(W.QAbstractItemView.EditTrigger.DoubleClicked|W.QAbstractItemView.EditTrigger.EditKeyPressed)
-            self.fill(self.result_table,self.results);self.fill(self.data_table,pd.concat(views).head(2000))
+            self.fill(self.result_table,self.results)
+            visible=pd.concat(views).head(2000)
+            self.fill(self.data_table,visible)
+            for i,(key,cycle) in enumerate(zip(visible.dataset_id,visible.cycle)):
+                self.data_table.item(i,0).setData(C.Qt.ItemDataRole.UserRole,(key,int(cycle)))
+            if plot_mode in ('capacity','rate_labels') and any(self.datasets[k].record_positions for k in ids):
+                notices.append('点击容量点或双击循环统计行查看单圈充放电')
             self.plot.enableAutoRange();self.plot.autoRange()
-            if not issues:self.workflows.put(f'@last:{self.mode.currentIndex()}',self.settings_snapshot())
+            if not issues and not single_preview:self.workflows.put(f'@last:{self.mode.currentIndex()}',self.settings_snapshot())
             self.statusBar().showMessage(f'已绘制 {len(self.plot_plan.table)} 个位置 · '+('；'.join(dict.fromkeys(notices)) or '计算完成'))
         except (ValueError,KeyError) as error:
             self.invalidate();self.refresh_timer.stop();self.log.appendPlainText(str(error));self.statusBar().showMessage(str(error))
@@ -790,6 +864,7 @@ class BatteryWindow(W.QMainWindow):
 
     def reset_parameters(self):
         if self.job:return
+        self.forget_automatic_mean()
         defaults={'activation':'','reference':'1','end':'','exclude':'','reason':'','mass':'','baseline':'',
             'last_n':'','rate_tolerance':'0.05','rate_absolute':'0.005','initial':'1','recovery':''}
         before={name:getattr(self,name).text() for name in defaults}
@@ -808,22 +883,42 @@ class BatteryWindow(W.QMainWindow):
             self.statusBar().showMessage('请先选择包含对应原生图层的 Origin 模板');return
         parent=W.QFileDialog.getExistingDirectory(self,'结果保存父目录')
         if not parent:return
-        control=ExportControl(self.stage.emit)
-        self.progress=W.QProgressDialog('正在准备导出','取消',0,0,self);self.progress.setMinimumDuration(0)
-        self.progress.canceled.connect(control.cancelled.set);self.stage.connect(self.progress.setLabelText)
-        self.progress.show();self.centralWidget().setEnabled(False);self.findChild(W.QToolBar).setEnabled(False)
-        self.job=self.queue.submit(export_battery,deepcopy([self.datasets[k] for k in self.calculated_ids]),deepcopy(self.views),
+        self.start_export(export_battery,deepcopy([self.datasets[k] for k in self.calculated_ids]),deepcopy(self.views),
             self.results.copy(),Path(parent)/('Battery-'+uuid4().hex[:8]),kind='Rate' if self.mode.currentIndex() else 'Cycling',
-            template=self.templates.currentData(),library=self.library,capacity=self.capacity.currentData(),control=control,
+            template=self.templates.currentData(),library=self.library,capacity=self.capacity.currentData(),
             dual_axis=self.dual_axis.isChecked(),inset=self.inset.isChecked(),rescale=self.rescale.isChecked(),
             plot_mode=self.plot_mode.currentData(),reference=int(self.reference.text()),initial_stage=int(self.initial.text()),
             workflow=self.settings_snapshot())
+
+    def export_trace(self,dialog):
+        from .battery_trace_export import export_traces
+        if self.job or dialog is not self.trace_dialog or dialog.selection is None:return
+        parent=W.QFileDialog.getExistingDirectory(dialog,'保存充放电工程及所选圈记录')
+        if not parent or dialog is not self.trace_dialog or dialog.selection is None:return
+        self.start_export(export_traces,dialog.data,dialog.selection,Path(parent)/('GCD-'+uuid4().hex[:8]),
+            template=dialog.template.currentData(),library=self.library,rescale=dialog.rescale.isChecked())
+
+    def start_export(self,operation,*args,**kwargs):
+        control=ExportControl(self.stage.emit)
+        self.progress=W.QProgressDialog('正在准备导出','取消',0,0,self)
+        self.progress.setMinimumDuration(0)
+        self.progress.canceled.connect(control.cancelled.set);self.stage.connect(self.progress.setLabelText)
+        self.centralWidget().setEnabled(False);self.findChild(W.QToolBar).setEnabled(False)
+        if self.trace_dialog:self.trace_dialog.setEnabled(False)
+        self.progress.show()
+        self.job=self.queue.submit(operation,*args,control=control,**kwargs)
         self.job.add_done_callback(self.finished.emit)
 
     def finish(self,future):
         self.job=None;self.centralWidget().setEnabled(True);self.findChild(W.QToolBar).setEnabled(True);self.progress.close();self.progress.deleteLater()
-        try:self.log.appendPlainText(f'导出完成：{future.result()}')
-        except Exception as error:self.log.appendPlainText(str(error));self.statusBar().showMessage(str(error));self.bottom.setCurrentWidget(self.log)
+        if self.trace_dialog:self.trace_dialog.setEnabled(True)
+        try:message=f'导出完成：{future.result()}'
+        except Exception as error:
+            message=str(error);self.bottom.setCurrentWidget(self.log)
+        self.log.appendPlainText(message);self.statusBar().showMessage(message)
+        if self.trace_dialog:
+            self.trace_dialog.notice.setText(message)
+            self.trace_dialog.notice.show()
 
     def dragEnterEvent(self,event):
         if not self.job and event.mimeData().hasUrls():event.acceptProposedAction()
@@ -832,6 +927,7 @@ class BatteryWindow(W.QMainWindow):
 
     def closeEvent(self,event):
         if self.job:event.ignore();return
+        self.close_trace()
         self.queue.shutdown(wait=False);self.closed=True;super().closeEvent(event)
 
     def showEvent(self,event):
